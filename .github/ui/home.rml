@@ -23,10 +23,10 @@
                 position: absolute;
 
                 left: 3.9%;
-                top: 1.7%;
+                top: 6%;
 
                 width: 74.6%;
-                height: 95.5%;
+                height: 88%;
 
                 box-sizing: border-box;
 
@@ -34,17 +34,6 @@
                 border-radius: 33px 60px 60px 33px;
 
                 background-color: #020405;
-
-                decorator: radial-gradient(
-                    ellipse farthest-corner at 100% 50%,
-                    #091820 0%,
-                    #050c10 38%,
-                    #020607 76%,
-                    #020405 100%
-                ) padding-box;
-
-                box-shadow:
-                    inset rgba(8, 113, 140, 0.09) -8px 0px 20px;
 
                 overflow: hidden;
 
