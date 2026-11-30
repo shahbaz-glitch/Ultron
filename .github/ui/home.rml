@@ -41,20 +41,20 @@
     #slide-edge {
       position: absolute;
       right: 0dp;
-      top: 60dp;
-      bottom: 60dp;
+      top: 52dp;
+      bottom: 52dp;
       width: 2dp;
       border-radius: 1dp;
       decorator: linear-gradient(
         to bottom,
         transparent 0%,
-        #235c70 9%,
-        #398da5 25%,
+        #235c70 5%,
+        #398da5 19%,
         #73d9ed 43%,
         #a4f3ff 50%,
         #73d9ed 57%,
-        #398da5 75%,
-        #235c70 91%,
+        #398da5 81%,
+        #235c70 95%,
         transparent 100%
       ) border-box;
       box-shadow:
@@ -67,10 +67,10 @@
       mask-image: linear-gradient(
         to bottom,
         transparent 0%,
-        rgba(0, 0, 0, 0.2) 8%,
-        #000000 22%,
-        #000000 78%,
-        rgba(0, 0, 0, 0.2) 92%,
+        rgba(0, 0, 0, 0.25) 5%,
+        #000000 15%,
+        #000000 85%,
+        rgba(0, 0, 0, 0.25) 95%,
         transparent 100%
       );
     }
