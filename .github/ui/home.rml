@@ -1,124 +1,106 @@
-
 <rml>
-    <head>
-        <title>Slide Panel</title>
-        <style>
-            body {
-                margin: 0px;
-                width: 100%;
-                height: 100%;
-                overflow: hidden;
-            }
+<head>
+  <title>Slide Panel</title>
+  <style>
+    body {
+      margin: 0px;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
 
-            #slide-stage {
-                position: absolute;
-                left: 0px;
-                top: 0px;
-                width: 100%;
-                height: 100%;
-                overflow: hidden;
-            }
+    #slide-stage {
+      position: absolute;
+      left: 0px;
+      top: 0px;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
 
-            #slide-panel {
-                position: absolute;
+    #slide-panel {
+      position: absolute;
+      left: 3.9%;
+      top: 6%;
+      width: 74.6%;
+      height: 88%;
+      box-sizing: border-box;
+      border: 1dp #19313b;
+      border-radius: 33dp 60dp 60dp 33dp;
+      background-color: #020405;
+      overflow: hidden;
+      transition: transform 0.72s cubic-in-out;
+    }
 
-                left: 3.9%;
-                top: 6%;
+    /* Closed state */
+    #slide-panel.closed {
+      transform: translateX(-110%);
+    }
 
-                width: 74.6%;
-                height: 88%;
+    /* Integrated blue-cyan edge */
+    #slide-edge {
+      position: absolute;
+      right: 0dp;
+      top: 60dp;
+      bottom: 60dp;
+      width: 2dp;
+      border-radius: 1dp;
+      decorator: linear-gradient(
+        to bottom,
+        transparent 0%,
+        #235c70 9%,
+        #398da5 25%,
+        #73d9ed 43%,
+        #a4f3ff 50%,
+        #73d9ed 57%,
+        #398da5 75%,
+        #235c70 91%,
+        transparent 100%
+      ) border-box;
+      box-shadow:
+        rgba(141, 238, 255, 0.95) 0px 0px 2px,
+        rgba(50, 191, 224, 0.85) 0px 0px 5px,
+        rgba(8, 126, 168, 0.60) 0px 0px 10px,
+        rgba(0, 107, 153, 0.27) 0px 0px 17px;
 
-                box-sizing: border-box;
+      /* Gradually fade upper and lower glow */
+      mask-image: linear-gradient(
+        to bottom,
+        transparent 0%,
+        rgba(0, 0, 0, 0.2) 8%,
+        #000000 22%,
+        #000000 78%,
+        rgba(0, 0, 0, 0.2) 92%,
+        transparent 100%
+      );
+    }
 
-                border: 1px #19313b;
-                border-radius: 33px 60px 60px 33px;
-
-                background-color: #020405;
-
-                overflow: hidden;
-
-                transition: transform 0.72s cubic-in-out;
-            }
-
-            /* Closed state */
-            #slide-panel.closed {
-                transform: translateX(-110%);
-            }
-
-            /* Integrated blue-cyan edge */
-            #slide-edge {
-                position: absolute;
-
-                right: 0px;
-                top: 7%;
-
-                width: 2px;
-                height: 86%;
-
-                border-radius: 1px;
-
-                decorator: linear-gradient(
-                    to bottom,
-                    transparent 0%,
-                    #235c70 9%,
-                    #398da5 25%,
-                    #73d9ed 43%,
-                    #a4f3ff 50%,
-                    #73d9ed 57%,
-                    #398da5 75%,
-                    #235c70 91%,
-                    transparent 100%
-                ) border-box;
-
-                box-shadow:
-                    rgba(141, 238, 255, 0.95) 0px 0px 2px,
-                    rgba(50, 191, 224, 0.85) 0px 0px 5px,
-                    rgba(8, 126, 168, 0.60) 0px 0px 10px,
-                    rgba(0, 107, 153, 0.27) 0px 0px 17px;
-
-                /* Gradually fade upper and lower glow */
-                mask-image: linear-gradient(
-                    to bottom,
-                    transparent 0%,
-                    rgba(0, 0, 0, 0.2) 8%,
-                    #000000 22%,
-                    #000000 78%,
-                    rgba(0, 0, 0, 0.2) 92%,
-                    transparent 100%
-                );
-            }
-
-            /* Thin inner cyan highlight */
-            #slide-edge-core {
-                position: absolute;
-
-                left: 0.5px;
-                top: 0px;
-
-                width: 1px;
-                height: 100%;
-
-                decorator: linear-gradient(
-                    to bottom,
-                    transparent,
-                    #d3faff 35%,
-                    #efffff 50%,
-                    #d3faff 65%,
-                    transparent
-                );
-
-                opacity: 0.8;
-            }
-        </style>
-    </head>
-
-    <body>
-        <div id="slide-stage">
-            <div id="slide-panel">
-                <div id="slide-edge">
-                    <div id="slide-edge-core"></div>
-                </div>
-            </div>
-        </div>
-    </body>
+    /* Thin inner cyan highlight */
+    #slide-edge-core {
+      position: absolute;
+      left: 0.5px;
+      top: 0px;
+      width: 1px;
+      height: 100%;
+      decorator: linear-gradient(
+        to bottom,
+        transparent,
+        #d3faff 35%,
+        #efffff 50%,
+        #d3faff 65%,
+        transparent
+      );
+      opacity: 0.8;
+    }
+  </style>
+</head>
+<body>
+  <div id="slide-stage">
+    <div id="slide-panel">
+      <div id="slide-edge">
+        <div id="slide-edge-core"></div>
+      </div>
+    </div>
+  </div>
+</body>
 </rml>
