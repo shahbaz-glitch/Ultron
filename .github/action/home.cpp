@@ -1,0 +1,2563 @@
+#include "ultron_api.h"
+
+#include <RmlUi/Core/Context.h>
+#include <RmlUi/Core/Element.h>
+#include <RmlUi/Core/ElementDocument.h>
+#include <RmlUi/Core/ElementText.h>
+#include <RmlUi/Core/ElementUtilities.h>
+#include <RmlUi/Core/Elements/ElementFormControlTextArea.h>
+#include <RmlUi/Core/Log.h>
+
+#if defined(__ANDROID__)
+#include <SDL3/SDL_system.h>
+#include <jni.h>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace
+{
+
+constexpr char kModuleName[] = "ObsidianWingChat";
+constexpr char kBarId[] = "input-bar";
+constexpr char kWingHitId[] = "wing-hit";
+constexpr char kScrollId[] = "input-scroll";
+constexpr char kInputId[] = "message-input";
+constexpr char kSendButtonId[] = "send-button";
+constexpr char kChatId[] = "chat-area";
+
+constexpr float kControlUnits = 14.22f;
+constexpr float kBarBottomUnits = 7.35f;
+constexpr float kChatGapUnits = 4.17f;
+constexpr float kFirstLeft = 18.63f;
+constexpr float kFirstRight = 12.99f;
+constexpr float kMultilineLeft = 4.17f;
+constexpr float kMultilineRight = 2.45f;
+constexpr float kExtraGap = 1.5f;
+constexpr float kGeometryEpsilon = 0.5f;
+
+// Breathing gap between soft keyboard and #input-bar.
+constexpr float kKeyboardBreathingGapDp = 10.0f;
+constexpr float kImeEaseSnappiness = 22.0f;
+
+// Long-press to edit threshold (600–700ms range).
+constexpr Uint64 kLongPressDurationMs = 650;
+
+// Gemini-style smooth scroll physics constants.
+constexpr size_t kVelocitySampleCapacity = 8;
+constexpr Uint64 kVelocityWindowMs = 100;
+constexpr Uint64 kFlingStationaryCutoffMs = 65;
+constexpr float kMomentumFriction = 3.2f;
+constexpr float kAutoScrollSnappiness = 20.0f;
+
+enum class TouchTarget
+{
+    None,
+    InputScroll,
+    ChatArea,
+    SendButton,
+    WingHit
+};
+
+enum class ScrollAnimMode
+{
+    None,
+    Momentum,
+    EaseToTarget
+};
+
+struct TouchSample
+{
+    Uint64 time_ms = 0;
+    float y = 0.0f;
+};
+
+
+/* ---------------------------------------------------------
+   ANDROID LIVE SYSTEM & IME INSETS (ADJUST_NOTHING)
+
+   Reads exact status bar / cutout top inset and live soft
+   keyboard bottom inset so #chat-area stays pinned below the
+   status bar and #input-bar floats cleanly above the keyboard
+   without panning the screen or resizing the GL surface.
+--------------------------------------------------------- */
+
+#if defined(__ANDROID__)
+
+struct AndroidInsets
+{
+    int top = 0;
+    int ime_bottom = 0;
+    int decor_height = 0;
+    bool valid = false;
+};
+
+struct AndroidInsetsJNI
+{
+    bool initialized = false;
+    bool available = false;
+    int sdk_version = 0;
+
+    jmethodID activity_get_window = nullptr;
+    jmethodID window_get_decor_view = nullptr;
+    jmethodID view_get_height = nullptr;
+    jmethodID view_get_root_insets = nullptr;
+    jmethodID view_get_visible_frame = nullptr;
+
+    // API 30+ WindowInsets.Type & Insets
+    bool has_api30 = false;
+    jint ime_mask = 0;
+    jint top_mask = 0;
+    jmethodID window_insets_get_insets = nullptr;
+    jfieldID insets_top = nullptr;
+    jfieldID insets_bottom = nullptr;
+
+    // API 26–29 fallback Rect
+    jclass rect_class = nullptr;
+    jmethodID rect_ctor = nullptr;
+    jfieldID rect_top = nullptr;
+    jfieldID rect_bottom = nullptr;
+};
+
+AndroidInsetsJNI& GetInsetsJNI()
+{
+    static AndroidInsetsJNI jni;
+    return jni;
+}
+
+void ClearJniException(JNIEnv* env)
+{
+    if (env && env->ExceptionCheck())
+    {
+        env->ExceptionClear();
+    }
+}
+
+bool InitAndroidInsetsJNI(JNIEnv* env, jobject activity)
+{
+    AndroidInsetsJNI& jni = GetInsetsJNI();
+
+    if (jni.initialized)
+        return jni.available;
+
+    jni.initialized = true;
+    jni.sdk_version = SDL_GetAndroidSDKVersion();
+
+    if (!env || !activity)
+        return false;
+
+    jclass activity_cls = env->GetObjectClass(activity);
+    jclass window_cls = env->FindClass("android/view/Window");
+    jclass view_cls = env->FindClass("android/view/View");
+    ClearJniException(env);
+
+    if (!activity_cls || !window_cls || !view_cls)
+        return false;
+
+    jni.activity_get_window = env->GetMethodID(
+        activity_cls, "getWindow", "()Landroid/view/Window;");
+    jni.window_get_decor_view = env->GetMethodID(
+        window_cls, "getDecorView", "()Landroid/view/View;");
+    jni.view_get_height = env->GetMethodID(
+        view_cls, "getHeight", "()I");
+    jni.view_get_root_insets = env->GetMethodID(
+        view_cls, "getRootWindowInsets", "()Landroid/view/WindowInsets;");
+    jni.view_get_visible_frame = env->GetMethodID(
+        view_cls, "getWindowVisibleDisplayFrame", "(Landroid/graphics/Rect;)V");
+    ClearJniException(env);
+
+    if (!jni.activity_get_window ||
+        !jni.window_get_decor_view ||
+        !jni.view_get_height)
+    {
+        return false;
+    }
+
+    if (jni.sdk_version >= 30 && jni.view_get_root_insets != nullptr)
+    {
+        jclass wi_cls = env->FindClass("android/view/WindowInsets");
+        jclass type_cls = env->FindClass("android/view/WindowInsets$Type");
+        jclass insets_cls = env->FindClass("android/graphics/Insets");
+        ClearJniException(env);
+
+        if (wi_cls && type_cls && insets_cls)
+        {
+            jmethodID m_ime = env->GetStaticMethodID(type_cls, "ime", "()I");
+            jmethodID m_status = env->GetStaticMethodID(type_cls, "statusBars", "()I");
+            jmethodID m_cutout = env->GetStaticMethodID(type_cls, "displayCutout", "()I");
+            jmethodID m_get_insets = env->GetMethodID(
+                wi_cls, "getInsets", "(I)Landroid/graphics/Insets;");
+            jfieldID f_top = env->GetFieldID(insets_cls, "top", "I");
+            jfieldID f_bottom = env->GetFieldID(insets_cls, "bottom", "I");
+            ClearJniException(env);
+
+            if (m_ime && m_status && m_cutout && m_get_insets && f_top && f_bottom)
+            {
+                const jint ime_bit = env->CallStaticIntMethod(type_cls, m_ime);
+                const jint status_bit = env->CallStaticIntMethod(type_cls, m_status);
+                const jint cutout_bit = env->CallStaticIntMethod(type_cls, m_cutout);
+                ClearJniException(env);
+
+                jni.ime_mask = ime_bit;
+                jni.top_mask = status_bit | cutout_bit;
+                jni.window_insets_get_insets = m_get_insets;
+                jni.insets_top = f_top;
+                jni.insets_bottom = f_bottom;
+                jni.has_api30 = true;
+            }
+        }
+    }
+
+    if (!jni.has_api30 && jni.view_get_visible_frame != nullptr)
+    {
+        jclass rect_local = env->FindClass("android/graphics/Rect");
+        ClearJniException(env);
+
+        if (rect_local)
+        {
+            jni.rect_ctor = env->GetMethodID(rect_local, "<init>", "()V");
+            jni.rect_top = env->GetFieldID(rect_local, "top", "I");
+            jni.rect_bottom = env->GetFieldID(rect_local, "bottom", "I");
+            ClearJniException(env);
+
+            if (jni.rect_ctor && jni.rect_top && jni.rect_bottom)
+            {
+                jni.rect_class = static_cast<jclass>(env->NewGlobalRef(rect_local));
+            }
+        }
+    }
+
+    jni.available = jni.has_api30 || (jni.rect_class != nullptr);
+    return jni.available;
+}
+
+AndroidInsets QueryAndroidInsets()
+{
+    AndroidInsets result{};
+
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+
+    if (!env)
+        return result;
+
+    if (env->PushLocalFrame(32) < 0)
+    {
+        ClearJniException(env);
+        return result;
+    }
+
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+
+    if (activity && InitAndroidInsetsJNI(env, activity))
+    {
+        const AndroidInsetsJNI& jni = GetInsetsJNI();
+
+        jobject window = env->CallObjectMethod(activity, jni.activity_get_window);
+        ClearJniException(env);
+
+        if (window)
+        {
+            jobject decor = env->CallObjectMethod(window, jni.window_get_decor_view);
+            ClearJniException(env);
+
+            if (decor)
+            {
+                result.decor_height = static_cast<int>(
+                    env->CallIntMethod(decor, jni.view_get_height));
+                ClearJniException(env);
+
+                if (jni.has_api30)
+                {
+                    jobject root_insets =
+                        env->CallObjectMethod(decor, jni.view_get_root_insets);
+                    ClearJniException(env);
+
+                    if (root_insets)
+                    {
+                        jobject top_insets = env->CallObjectMethod(
+                            root_insets,
+                            jni.window_insets_get_insets,
+                            jni.top_mask);
+                        ClearJniException(env);
+
+                        if (top_insets)
+                        {
+                            result.top = std::max(
+                                0,
+                                static_cast<int>(
+                                    env->GetIntField(top_insets, jni.insets_top)));
+                        }
+
+                        jobject ime_insets = env->CallObjectMethod(
+                            root_insets,
+                            jni.window_insets_get_insets,
+                            jni.ime_mask);
+                        ClearJniException(env);
+
+                        if (ime_insets)
+                        {
+                            result.ime_bottom = std::max(
+                                0,
+                                static_cast<int>(
+                                    env->GetIntField(ime_insets, jni.insets_bottom)));
+                        }
+
+                        result.valid = true;
+                    }
+                }
+                else if (jni.rect_class != nullptr)
+                {
+                    jobject rect = env->NewObject(jni.rect_class, jni.rect_ctor);
+                    ClearJniException(env);
+
+                    if (rect)
+                    {
+                        env->CallVoidMethod(decor, jni.view_get_visible_frame, rect);
+                        ClearJniException(env);
+
+                        const int r_top = static_cast<int>(
+                            env->GetIntField(rect, jni.rect_top));
+                        const int r_bottom = static_cast<int>(
+                            env->GetIntField(rect, jni.rect_bottom));
+
+                        result.top = std::max(0, r_top);
+
+                        const int bottom_diff = result.decor_height - r_bottom;
+                        result.ime_bottom =
+                            (result.decor_height > 0 &&
+                             bottom_diff > result.decor_height / 6)
+                            ? bottom_diff
+                            : 0;
+
+                        result.valid = true;
+                    }
+                }
+            }
+        }
+    }
+
+    env->PopLocalFrame(nullptr);
+    return result;
+}
+
+#endif
+
+
+/* ---------------------------------------------------------
+   INPUT & CHAT STATE
+--------------------------------------------------------- */
+
+struct InputState
+{
+    Rml::ElementDocument* document = nullptr;
+
+    Rml::Element* bar = nullptr;
+    Rml::Element* wing_hit = nullptr;
+    Rml::Element* scroll = nullptr;
+    Rml::Element* send_button = nullptr;
+    Rml::Element* chat = nullptr;
+
+    Rml::ElementFormControlTextArea* input = nullptr;
+
+    bool word_break_configured = false;
+    bool chat_area_configured = false;
+    bool first_line_shifted = false;
+    bool updating = false;
+    bool app_in_background = false;
+
+    int last_line_count = 0;
+    int last_max_rows = 1;
+
+    float last_control_height = 0.0f;
+    float last_panel_width = 0.0f;
+    float last_chat_width = 0.0f;
+
+    float last_scroll_height = -1.0f;
+    float last_textarea_height = -1.0f;
+    float last_bar_height = -1.0f;
+
+    // Viewport-anchored layout cache (keeps #chat-area top fixed).
+    float last_bar_bottom = -1.0f;
+    float last_chat_top = -1.0f;
+    float last_chat_bottom = -1.0f;
+    float last_chat_height = -1.0f;
+
+    // Live Android inset & smooth IME glide state.
+    float status_bar_top = 0.0f;
+    float target_ime_bottom = 0.0f;
+    float display_ime_bottom = 0.0f;
+    Uint64 insets_last_ms = 0;
+    bool insets_monitor_posted = false;
+
+    // Isolated mobile touch state for #input-scroll, #chat-area,
+    // #send-button, and #wing-hit.
+    TouchTarget touch_target = TouchTarget::None;
+    bool touch_active = false;
+    bool is_scrolling = false;
+    bool touch_moved = false;
+    bool caught_momentum = false;
+    SDL_TouchID touch_id = 0;
+    SDL_FingerID finger_id = 0;
+    float touch_start_x = 0.0f;
+    float touch_start_y = 0.0f;
+    float touch_start_scroll_top = 0.0f;
+    Uint64 last_motion_ms = 0;
+
+    std::array<TouchSample, kVelocitySampleCapacity> velocity_samples{};
+    size_t velocity_sample_count = 0;
+
+    // Long-press detection state for chat bubbles (active only when expanded).
+    bool long_press_pending = false;
+    bool long_press_triggered = false;
+    bool long_press_posted = false;
+    Uint64 long_press_start_ms = 0;
+    Rml::Element* long_press_bubble = nullptr;
+
+    // Active edit session backup (restored if user clears input bar).
+    bool edit_active = false;
+    bool entering_edit = false;
+    float edit_saved_scroll_top = 0.0f;
+    std::vector<Rml::String> edit_backup_texts;
+
+    // VSync-locked smooth momentum & ease-to-bottom animation state.
+    ScrollAnimMode anim_mode = ScrollAnimMode::None;
+    TouchTarget anim_target = TouchTarget::None;
+    bool anim_goal_is_bottom = false;
+    float anim_scroll_pos = 0.0f;
+    float anim_velocity = 0.0f;
+    float anim_goal_scroll = 0.0f;
+    Uint64 anim_last_ms = 0;
+    bool anim_posted = false;
+
+    Rml::String last_value;
+};
+
+
+InputState& State()
+{
+    static InputState state;
+    return state;
+}
+
+
+bool IsBarExpanded(const InputState& state)
+{
+    return state.bar != nullptr &&
+           state.bar->IsClassSet("expanded");
+}
+
+
+void StopScrollAnimation(InputState& state)
+{
+    state.anim_mode = ScrollAnimMode::None;
+    state.anim_target = TouchTarget::None;
+    state.anim_goal_is_bottom = false;
+    state.anim_velocity = 0.0f;
+}
+
+
+void CancelPendingLongPress(InputState& state)
+{
+    state.long_press_pending = false;
+    state.long_press_start_ms = 0;
+    state.long_press_bubble = nullptr;
+}
+
+
+void ResetTouchScroll(InputState& state)
+{
+    CancelPendingLongPress(state);
+    state.long_press_triggered = false;
+
+    state.touch_target = TouchTarget::None;
+    state.touch_active = false;
+    state.is_scrolling = false;
+    state.touch_moved = false;
+    state.caught_momentum = false;
+    state.touch_id = 0;
+    state.finger_id = 0;
+    state.touch_start_x = 0.0f;
+    state.touch_start_y = 0.0f;
+    state.touch_start_scroll_top = 0.0f;
+    state.last_motion_ms = 0;
+    state.velocity_sample_count = 0;
+}
+
+
+void PushVelocitySample(
+    InputState& state,
+    Uint64 time_ms,
+    float y)
+{
+    if (state.velocity_sample_count < kVelocitySampleCapacity)
+    {
+        state.velocity_samples[state.velocity_sample_count++] =
+            TouchSample{time_ms, y};
+        return;
+    }
+
+    for (size_t i = 1; i < kVelocitySampleCapacity; ++i)
+    {
+        state.velocity_samples[i - 1] = state.velocity_samples[i];
+    }
+
+    state.velocity_samples[kVelocitySampleCapacity - 1] =
+        TouchSample{time_ms, y};
+}
+
+
+bool IsInsideElement(
+    Rml::Element* element,
+    const char* target_id)
+{
+    while (element != nullptr)
+    {
+        if (element->GetId() == target_id)
+            return true;
+
+        element = element->GetParentNode();
+    }
+
+    return false;
+}
+
+
+bool IsInsideInput(Rml::Element* element)
+{
+    return IsInsideElement(element, kInputId) ||
+           IsInsideElement(element, kScrollId);
+}
+
+
+void ClearTextSelection(InputState& state)
+{
+    if (!state.input)
+        return;
+
+    int sel_start = 0;
+    int sel_end = 0;
+    state.input->GetSelection(&sel_start, &sel_end, nullptr);
+
+    if (sel_start != sel_end)
+    {
+        state.input->SetSelectionRange(sel_end, sel_end);
+    }
+}
+
+
+void DismissKeyboard(InputState& state)
+{
+    if (state.input)
+    {
+        state.input->Blur();
+    }
+
+    if (SDL_Window* window = SDL_GetKeyboardFocus())
+    {
+        SDL_ClearComposition(window);
+
+        if (SDL_TextInputActive(window))
+        {
+            SDL_StopTextInput(window);
+        }
+    }
+}
+
+
+/* ---------------------------------------------------------
+   FORWARD DECLARATIONS
+--------------------------------------------------------- */
+
+void ConfigureChatArea(InputState& state);
+void SyncViewportAndChatLayout(InputState& state, bool from_ime_step = false);
+void EnsureInsetsMonitor(InputState& state);
+void StartSmoothScrollToBottom(InputState& state);
+void UpdateInput(InputState& state);
+void SendCurrentMessage(InputState& state);
+void ToggleBarExpanded(InputState& state);
+
+
+/* ---------------------------------------------------------
+   ELEMENT BINDING
+--------------------------------------------------------- */
+
+bool BindElements(Rml::Element* source)
+{
+    if (!source)
+        return false;
+
+    Rml::ElementDocument* document =
+        source->GetOwnerDocument();
+
+    if (!document)
+        return false;
+
+    InputState& state = State();
+
+    if (state.document != document)
+    {
+        state = InputState{};
+        state.document = document;
+    }
+
+    state.bar = document->GetElementById(kBarId);
+    state.wing_hit = document->GetElementById(kWingHitId);
+    state.scroll = document->GetElementById(kScrollId);
+    state.send_button = document->GetElementById(kSendButtonId);
+    state.chat = document->GetElementById(kChatId);
+
+    Rml::Element* input =
+        document->GetElementById(kInputId);
+
+    state.input =
+        input && input->GetTagName() == "textarea"
+        ? static_cast<Rml::ElementFormControlTextArea*>(input)
+        : nullptr;
+
+    if (!state.bar || !state.wing_hit || !state.scroll ||
+        !state.send_button || !state.chat || !state.input)
+        return false;
+
+    ConfigureChatArea(state);
+    SyncViewportAndChatLayout(state, false);
+    EnsureInsetsMonitor(state);
+    return true;
+}
+
+
+/* ---------------------------------------------------------
+   INTERNAL TEXT ELEMENT
+--------------------------------------------------------- */
+
+Rml::ElementText* GetTextElement(
+    Rml::Element* element)
+{
+    if (!element || element->GetNumChildren(true) < 1)
+        return nullptr;
+
+    Rml::Element* child = element->GetChild(0);
+
+    if (!child || child->GetTagName() != "#text")
+        return nullptr;
+
+    return static_cast<Rml::ElementText*>(child);
+}
+
+
+Rml::String GetBubbleText(Rml::Element* bubble)
+{
+    if (!bubble)
+        return {};
+
+    Rml::String result;
+    const int child_count = bubble->GetNumChildren(true);
+
+    for (int i = 0; i < child_count; ++i)
+    {
+        Rml::Element* child = bubble->GetChild(i);
+
+        if (child && child->GetTagName() == "#text")
+        {
+            result += static_cast<Rml::ElementText*>(child)->GetText();
+        }
+    }
+
+    return result;
+}
+
+
+/* ---------------------------------------------------------
+   CHAT AREA CONFIGURATION
+
+   Locks #chat-area width to 88% (matching left: 6%; right: 6%)
+   and hides RmlUi's default desktop scrollbars so bubbles
+   always have full horizontal width.
+--------------------------------------------------------- */
+
+void HideNativeScrollbars(Rml::Element* container)
+{
+    if (!container)
+        return;
+
+    const int total_children = container->GetNumChildren(true);
+
+    for (int i = 0; i < total_children; ++i)
+    {
+        Rml::Element* child = container->GetChild(i);
+
+        if (!child)
+            continue;
+
+        const Rml::String& tag = child->GetTagName();
+
+        if (tag == "scrollbarvertical")
+        {
+            child->SetProperty("width", "0px");
+            child->SetProperty("visibility", "hidden");
+        }
+        else if (tag == "scrollbarhorizontal")
+        {
+            child->SetProperty("height", "0px");
+            child->SetProperty("visibility", "hidden");
+        }
+    }
+}
+
+
+void ConfigureChatArea(InputState& state)
+{
+    if (!state.chat)
+        return;
+
+    if (!state.chat_area_configured)
+    {
+        state.chat->SetProperty("width", "88%");
+        state.chat->SetProperty("overflow-x", "hidden");
+        state.chat_area_configured = true;
+    }
+
+    HideNativeScrollbars(state.chat);
+}
+
+
+/* ---------------------------------------------------------
+   MULTILINE WORD BREAK
+--------------------------------------------------------- */
+
+void ConfigureMultilineWordBreak(InputState& state)
+{
+    if (state.word_break_configured || !state.input)
+        return;
+
+    if (!state.input->SetProperty(
+            "word-break",
+            "break-word"))
+    {
+        Rml::Log::Message(
+            Rml::Log::LT_WARNING,
+            "ObsidianWingChat: Failed to configure "
+            "word-break: break-word.");
+        return;
+    }
+
+    state.word_break_configured = true;
+}
+
+
+/* ---------------------------------------------------------
+   TEXT STATE
+--------------------------------------------------------- */
+
+bool HasVisibleText(const Rml::String& value)
+{
+    return std::any_of(
+        value.begin(),
+        value.end(),
+        [](unsigned char ch)
+        {
+            return std::isspace(ch) == 0;
+        });
+}
+
+
+Rml::String TrimMessage(const Rml::String& value)
+{
+    size_t start = 0;
+
+    while (start < value.size() &&
+           std::isspace(static_cast<unsigned char>(value[start])) != 0)
+    {
+        ++start;
+    }
+
+    size_t end = value.size();
+
+    while (end > start &&
+           std::isspace(static_cast<unsigned char>(value[end - 1])) != 0)
+    {
+        --end;
+    }
+
+    return value.substr(start, end - start);
+}
+
+
+bool IsAppendOnly(
+    const Rml::String& previous,
+    const Rml::String& current)
+{
+    return current.size() >= previous.size() &&
+           std::equal(
+               previous.begin(),
+               previous.end(),
+               current.begin());
+}
+
+
+void SetClass(
+    Rml::Element* element,
+    const char* id,
+    const char* class_name,
+    bool enabled)
+{
+    if (element &&
+        element->IsClassSet(class_name) != enabled)
+    {
+        Ultron_SetElementClass(
+            id,
+            class_name,
+            enabled);
+    }
+}
+
+
+Rml::String Pixels(float value)
+{
+    return std::to_string(
+        std::max(value, 0.0f)) + "px";
+}
+
+
+float GetDpRatio(const InputState& state)
+{
+    if (state.document)
+    {
+        if (Rml::Context* context = state.document->GetContext())
+        {
+            return std::max(
+                context->GetDensityIndependentPixelRatio(),
+                1.0f);
+        }
+    }
+
+    return 1.0f;
+}
+
+
+/* ---------------------------------------------------------
+   VIEWPORT-ANCHORED LAYOUT (#chat-area + #input-bar)
+
+   ChatGPT-style anchored chat behavior:
+   - #chat-area's top stays locked below the status bar so
+     messages that haven't reached #input-bar NEVER shift up.
+   - As soon as messages reach #input-bar (from keyboard open
+     or 1->4 line typing expansion), #chat-area auto-scrolls
+     so the latest message never hides beneath #input-bar.
+   - When the keyboard dismisses and #input-bar glides down,
+     the bottom messages glide down smoothly WITH #input-bar.
+--------------------------------------------------------- */
+
+float GetMaxChatScroll(const InputState& state);
+
+void SyncViewportAndChatLayout(
+    InputState& state,
+    bool from_ime_step)
+{
+    if (!state.document ||
+        !state.bar ||
+        !state.wing_hit ||
+        !state.chat)
+    {
+        return;
+    }
+
+    Rml::Context* context = state.document->GetContext();
+
+    if (!context)
+        return;
+
+    const float viewport_height =
+        static_cast<float>(context->GetDimensions().y);
+
+    if (viewport_height <= kGeometryEpsilon)
+        return;
+
+    const float control_height =
+        state.wing_hit->GetOffsetHeight();
+
+    if (control_height <= kGeometryEpsilon)
+        return;
+
+    const float dp_ratio = GetDpRatio(state);
+    const float resting_bar_bottom =
+        control_height * (kBarBottomUnits / kControlUnits);
+    const float bar_to_chat_gap =
+        control_height * (kChatGapUnits / kControlUnits);
+
+    const bool ime_active = state.display_ime_bottom > kGeometryEpsilon;
+    const float bar_bottom =
+        ime_active
+        ? std::max(
+              resting_bar_bottom,
+              state.display_ime_bottom + kKeyboardBreathingGapDp * dp_ratio)
+        : resting_bar_bottom;
+
+    const float bar_height =
+        (state.first_line_shifted && state.last_bar_height > kGeometryEpsilon)
+        ? state.last_bar_height
+        : control_height;
+
+    const float top_margin = control_height * (2.0f / kControlUnits);
+    const float chat_top =
+        state.status_bar_top > kGeometryEpsilon
+        ? state.status_bar_top + top_margin
+        : control_height * (6.0f / kControlUnits);
+
+    const float chat_bottom =
+        bar_bottom + bar_height + bar_to_chat_gap;
+
+    const float chat_height = std::max(
+        1.0f,
+        viewport_height - chat_top - chat_bottom);
+
+    if (std::fabs(bar_bottom - state.last_bar_bottom) > kGeometryEpsilon)
+    {
+        if (ime_active)
+        {
+            state.bar->SetProperty("bottom", Pixels(bar_bottom));
+        }
+        else
+        {
+            state.bar->RemoveProperty("bottom");
+        }
+
+        state.last_bar_bottom = bar_bottom;
+    }
+
+    const bool top_changed =
+        std::fabs(chat_top - state.last_chat_top) > kGeometryEpsilon;
+    const bool bottom_changed =
+        std::fabs(chat_bottom - state.last_chat_bottom) > kGeometryEpsilon;
+    const bool height_changed =
+        std::fabs(chat_height - state.last_chat_height) > kGeometryEpsilon;
+
+    if (!top_changed && !bottom_changed && !height_changed)
+        return;
+
+    // Measure scroll pinning BEFORE resizing #chat-area.
+    const float prev_max_scroll = GetMaxChatScroll(state);
+    const float prev_scroll_top = state.chat->GetScrollTop();
+    const float bottom_pin_slop = 28.0f * dp_ratio;
+
+    const bool user_touching_chat =
+        state.touch_active &&
+        state.touch_target == TouchTarget::ChatArea;
+
+    const bool ease_to_bottom =
+        state.anim_mode == ScrollAnimMode::EaseToTarget &&
+        state.anim_target == TouchTarget::ChatArea &&
+        state.anim_goal_is_bottom;
+
+    const bool was_at_bottom =
+        !user_touching_chat &&
+        (ease_to_bottom ||
+         prev_max_scroll <= kGeometryEpsilon ||
+         (prev_max_scroll - prev_scroll_top) <= bottom_pin_slop);
+
+    if (top_changed)
+    {
+        state.chat->SetProperty("top", Pixels(chat_top));
+        state.last_chat_top = chat_top;
+    }
+
+    if (bottom_changed)
+    {
+        state.chat->SetProperty("bottom", Pixels(chat_bottom));
+        state.last_chat_bottom = chat_bottom;
+    }
+
+    if (height_changed)
+    {
+        state.chat->SetProperty("height", Pixels(chat_height));
+        state.last_chat_height = chat_height;
+    }
+
+    state.document->UpdateDocument();
+    HideNativeScrollbars(state.chat);
+
+    const float new_max_scroll = GetMaxChatScroll(state);
+
+    if (was_at_bottom)
+    {
+        if (ease_to_bottom)
+        {
+            state.anim_goal_scroll = new_max_scroll;
+
+            if (state.chat->GetScrollTop() > new_max_scroll + kGeometryEpsilon)
+            {
+                state.chat->SetScrollTop(new_max_scroll);
+                state.anim_scroll_pos = new_max_scroll;
+            }
+        }
+        else if (new_max_scroll > prev_max_scroll + kGeometryEpsilon)
+        {
+            // Input bar rose or expanded into the latest sent message.
+            if (from_ime_step)
+            {
+                state.chat->SetScrollTop(new_max_scroll);
+
+                if (state.anim_target == TouchTarget::ChatArea)
+                {
+                    state.anim_scroll_pos = new_max_scroll;
+                }
+            }
+            else
+            {
+                StartSmoothScrollToBottom(state);
+            }
+        }
+        else
+        {
+            // Input bar is gliding back down: bring bottom messages smoothly
+            // down in exact lockstep with #input-bar.
+            state.chat->SetScrollTop(new_max_scroll);
+
+            if (state.anim_target == TouchTarget::ChatArea)
+            {
+                state.anim_scroll_pos = new_max_scroll;
+            }
+        }
+    }
+    else if (state.chat->GetScrollTop() > new_max_scroll + kGeometryEpsilon)
+    {
+        state.chat->SetScrollTop(new_max_scroll);
+
+        if (state.anim_target == TouchTarget::ChatArea)
+        {
+            state.anim_scroll_pos = new_max_scroll;
+        }
+    }
+}
+
+
+void StepInsetsMonitorTask(void*);
+
+void EnsureInsetsMonitor(InputState& state)
+{
+#if defined(__ANDROID__)
+    if (state.insets_monitor_posted ||
+        state.app_in_background ||
+        !state.document)
+    {
+        return;
+    }
+
+    if (Ultron_PostToUI(&StepInsetsMonitorTask, nullptr))
+    {
+        state.insets_monitor_posted = true;
+    }
+#else
+    (void)state;
+#endif
+}
+
+
+#if defined(__ANDROID__)
+void StepInsetsMonitor(InputState& state)
+{
+    state.insets_monitor_posted = false;
+
+    if (state.app_in_background ||
+        !state.document ||
+        !state.document->IsVisible())
+    {
+        return;
+    }
+
+    Rml::Context* context = state.document->GetContext();
+
+    if (!context)
+        return;
+
+    const float viewport_height =
+        static_cast<float>(context->GetDimensions().y);
+
+    const AndroidInsets insets = QueryAndroidInsets();
+
+    if (insets.valid && viewport_height > kGeometryEpsilon)
+    {
+        const float scale_y =
+            insets.decor_height > 0
+            ? (viewport_height / static_cast<float>(insets.decor_height))
+            : 1.0f;
+
+        const float scaled_top =
+            static_cast<float>(insets.top) * scale_y;
+        const float scaled_ime =
+            static_cast<float>(insets.ime_bottom) * scale_y;
+
+        if (scaled_top > kGeometryEpsilon)
+        {
+            state.status_bar_top = scaled_top;
+        }
+
+        state.target_ime_bottom = std::max(0.0f, scaled_ime);
+    }
+
+    const Uint64 now = SDL_GetTicks();
+    const Uint64 elapsed_ms =
+        state.insets_last_ms != 0 && now >= state.insets_last_ms
+        ? (now - state.insets_last_ms)
+        : 16;
+    state.insets_last_ms = now;
+
+    const float diff = state.target_ime_bottom - state.display_ime_bottom;
+    bool ime_moved = false;
+
+    if (std::fabs(diff) <= kGeometryEpsilon)
+    {
+        if (state.display_ime_bottom != state.target_ime_bottom)
+        {
+            state.display_ime_bottom = state.target_ime_bottom;
+            ime_moved = true;
+        }
+    }
+    else
+    {
+        const float dt = std::min(
+            static_cast<float>(elapsed_ms) * 0.001f,
+            0.05f);
+        const float alpha = 1.0f - std::exp(-kImeEaseSnappiness * dt);
+        state.display_ime_bottom += diff * alpha;
+        ime_moved = true;
+
+        if (std::fabs(state.target_ime_bottom - state.display_ime_bottom) <= kGeometryEpsilon)
+        {
+            state.display_ime_bottom = state.target_ime_bottom;
+        }
+    }
+
+    SyncViewportAndChatLayout(state, ime_moved);
+    EnsureInsetsMonitor(state);
+}
+#endif
+
+
+void StepInsetsMonitorTask(void*)
+{
+#if defined(__ANDROID__)
+    StepInsetsMonitor(State());
+#endif
+}
+
+
+/* ---------------------------------------------------------
+   HORIZONTAL CHAT BUBBLE SIZING
+
+   Measures the message's natural horizontal width AND accounts
+   for both padding + border frame so bubbles fit cleanly inside
+   #chat-area right up to the right edge with zero clipping.
+--------------------------------------------------------- */
+
+float GetChatContentWidth(const InputState& state)
+{
+    if (!state.chat)
+        return 0.0f;
+
+    const float content_width =
+        state.chat->GetBox().GetSize(Rml::BoxArea::Content).x;
+
+    const float client_width =
+        state.chat->GetClientWidth();
+
+    float width = 0.0f;
+
+    if (content_width > kGeometryEpsilon && client_width > kGeometryEpsilon)
+    {
+        width = std::min(content_width, client_width);
+    }
+    else if (content_width > kGeometryEpsilon)
+    {
+        width = content_width;
+    }
+    else if (client_width > kGeometryEpsilon)
+    {
+        width = client_width;
+    }
+    else if (state.document)
+    {
+        if (Rml::Context* context = state.document->GetContext())
+        {
+            width = static_cast<float>(context->GetDimensions().x) * 0.88f;
+        }
+    }
+
+    return std::max(width, 0.0f);
+}
+
+
+void LayoutChatBubble(
+    Rml::Element* bubble,
+    float chat_content_width)
+{
+    if (!bubble || chat_content_width <= kGeometryEpsilon)
+        return;
+
+    Rml::ElementText* text_el = GetTextElement(bubble);
+
+    if (!text_el)
+        return;
+
+    const Rml::String& text = text_el->GetText();
+    float widest_line = 0.0f;
+    size_t line_start = 0;
+
+    while (line_start <= text.size())
+    {
+        const size_t newline_pos = text.find('\n', line_start);
+        const size_t line_end =
+            newline_pos == Rml::String::npos
+            ? text.size()
+            : newline_pos;
+
+        if (line_end > line_start)
+        {
+            const Rml::StringView segment(
+                text,
+                line_start,
+                line_end - line_start);
+
+            const float seg_width = static_cast<float>(
+                Rml::ElementUtilities::GetStringWidth(
+                    text_el,
+                    segment));
+
+            if (seg_width > widest_line)
+                widest_line = seg_width;
+        }
+
+        if (newline_pos == Rml::String::npos)
+            break;
+
+        line_start = newline_pos + 1;
+    }
+
+    const float dp_ratio = std::max(
+        Rml::ElementUtilities::GetDensityIndependentPixelRatio(text_el),
+        1.0f);
+
+    // Include BOTH horizontal padding and horizontal border thickness.
+    const Rml::Box& box = bubble->GetBox();
+    const float horizontal_frame =
+        box.GetFrameSize(Rml::BoxArea::Padding).x +
+        box.GetFrameSize(Rml::BoxArea::Border).x;
+
+    const float max_outer_width = chat_content_width * 0.88f;
+    const float max_content_width =
+        std::max(1.0f, max_outer_width - horizontal_frame);
+
+    const float line_height = std::max(bubble->GetLineHeight(), 1.0f);
+    const float min_content_width =
+        std::min(max_content_width, line_height * 0.7f);
+
+    const float safety_px = std::ceil(dp_ratio * 3.0f);
+    const float target_content_width = std::ceil(std::clamp(
+        widest_line + safety_px,
+        min_content_width,
+        max_content_width));
+
+    const float bubble_outer_width =
+        target_content_width + horizontal_frame;
+
+    const float left_margin = std::floor(
+        std::max(0.0f, chat_content_width - bubble_outer_width));
+
+    bubble->SetProperty("box-sizing", "content-box");
+    bubble->SetProperty("width", Pixels(target_content_width));
+    bubble->SetProperty("max-width", Pixels(max_content_width));
+    bubble->SetProperty("margin-left", Pixels(left_margin));
+    bubble->SetProperty("margin-right", "0px");
+}
+
+
+void RelayoutAllChatBubbles(InputState& state)
+{
+    if (!state.chat || !state.document)
+        return;
+
+    ConfigureChatArea(state);
+
+    const float chat_width = GetChatContentWidth(state);
+
+    if (chat_width <= kGeometryEpsilon)
+        return;
+
+    const int child_count = state.chat->GetNumChildren(false);
+
+    for (int i = 0; i < child_count; ++i)
+    {
+        Rml::Element* child = state.chat->GetChild(i);
+
+        if (child && child->IsClassSet("chat-message"))
+        {
+            LayoutChatBubble(child, chat_width);
+        }
+    }
+
+    state.last_chat_width = chat_width;
+}
+
+
+Rml::Element* AppendChatBubble(
+    InputState& state,
+    const Rml::String& message)
+{
+    if (!state.document || !state.chat)
+        return nullptr;
+
+    Rml::ElementPtr bubble =
+        state.document->CreateElement("div");
+
+    if (!bubble)
+        return nullptr;
+
+    bubble->SetClass("chat-message", true);
+    bubble->SetProperty("word-break", "break-word");
+
+    if (Rml::ElementPtr text_node =
+            state.document->CreateTextNode(message))
+    {
+        bubble->AppendChild(std::move(text_node));
+    }
+
+    return state.chat->AppendChild(std::move(bubble));
+}
+
+
+Rml::Element* FindChatBubbleAtPoint(
+    const InputState& state,
+    float x,
+    float y)
+{
+    if (!state.chat)
+        return nullptr;
+
+    const Rml::Vector2f point{x, y};
+    const int child_count = state.chat->GetNumChildren(false);
+
+    for (int i = 0; i < child_count; ++i)
+    {
+        Rml::Element* child = state.chat->GetChild(i);
+
+        if (child &&
+            child->IsClassSet("chat-message") &&
+            child->IsPointWithinElement(point))
+        {
+            return child;
+        }
+    }
+
+    return nullptr;
+}
+
+
+/* ---------------------------------------------------------
+   FIRST-LINE SHIFT DETECTION
+--------------------------------------------------------- */
+
+bool IsFirstLineReadyToShift(
+    Rml::ElementText* text_element,
+    float available_width,
+    float cursor_width)
+{
+    if (!text_element || available_width <= 0.0f)
+        return false;
+
+    const Rml::String& text =
+        text_element->GetText();
+
+    if (text.empty())
+        return false;
+
+    if (text.find('\n') != Rml::String::npos)
+        return true;
+
+    const Rml::StringView first_line(
+        text,
+        0,
+        text.size());
+
+    const float occupied_width =
+        static_cast<float>(
+            Rml::ElementUtilities::GetStringWidth(
+                text_element,
+                first_line));
+
+    return occupied_width + cursor_width >= available_width;
+}
+
+
+/* ---------------------------------------------------------
+   NATIVE WRAP DETECTION (single-line layout)
+--------------------------------------------------------- */
+
+bool HasNativeWrapped(InputState& state)
+{
+    const float line_height =
+        state.input->GetLineHeight();
+
+    if (line_height <= 0.0f)
+        return false;
+
+    const float client_height =
+        state.input->GetClientHeight();
+
+    if (client_height < line_height * 0.9f)
+        return false;
+
+    return state.input->GetScrollHeight() -
+               client_height >=
+           line_height * 0.75f;
+}
+
+
+/* ---------------------------------------------------------
+   RMLUI-NATIVE LINE COUNT
+--------------------------------------------------------- */
+
+int CountWrappedLines(
+    Rml::ElementText* text_element,
+    float available_width,
+    float cursor_width)
+{
+    if (!text_element)
+        return 1;
+
+    const Rml::String& text =
+        text_element->GetText();
+
+    if (text.empty())
+        return 1;
+
+    const float maximum_line_width =
+        available_width - cursor_width;
+
+    if (maximum_line_width <= 0.0f)
+        return 1;
+
+    int line_begin = 0;
+    int line_count = 0;
+
+    bool last_line = false;
+    bool counted_trailing_empty = false;
+
+    do
+    {
+        Rml::String line_content;
+
+        int line_size = 0;
+        float line_width = 0.0f;
+
+        last_line = text_element->GenerateLine(
+            line_content,
+            line_size,
+            line_width,
+            line_begin,
+            maximum_line_width,
+            0.0f,
+            false,
+            false,
+            false);
+
+        int editable_length =
+            static_cast<int>(line_content.size());
+
+        if (!line_content.empty() &&
+            line_content.back() == '\n')
+        {
+            --editable_length;
+        }
+
+        const size_t space_begin = std::min(
+            text.size(),
+            static_cast<size_t>(
+                line_begin + std::max(editable_length, 0)));
+
+        const size_t found =
+            text.find_first_not_of(' ', space_begin);
+
+        const size_t space_end =
+            found == Rml::String::npos
+            ? text.size()
+            : found;
+
+        const size_t trailing_spaces =
+            space_end - space_begin;
+
+        if (trailing_spaces > 0)
+        {
+            line_size +=
+                static_cast<int>(trailing_spaces);
+
+            if (space_end < text.size() &&
+                text[space_end] == '\n')
+            {
+                ++line_size;
+            }
+
+            if (space_end == text.size())
+                last_line = true;
+        }
+
+        if (line_size <= 0)
+        {
+            ++line_count;
+            counted_trailing_empty = true;
+            break;
+        }
+
+        line_begin += line_size;
+        ++line_count;
+
+    }
+    while (!last_line);
+
+    if (!counted_trailing_empty &&
+        !text.empty() &&
+        text.back() == '\n' &&
+        line_begin >= static_cast<int>(text.size()))
+    {
+        ++line_count;
+    }
+
+    return std::max(line_count, 1);
+}
+
+
+/* ---------------------------------------------------------
+   RESPONSIVE TEXT WIDTH
+--------------------------------------------------------- */
+
+float GetBarTargetClientWidth(const InputState& state)
+{
+    float width = state.bar ? state.bar->GetClientWidth() : 0.0f;
+
+    // Measure against full expanded width (88%) even mid-transition.
+    if (IsBarExpanded(state) && state.document)
+    {
+        if (Rml::Context* context = state.document->GetContext())
+        {
+            const float viewport_width =
+                static_cast<float>(context->GetDimensions().x);
+
+            if (viewport_width > 0.0f)
+            {
+                width = std::max(width, viewport_width * 0.88f);
+            }
+        }
+    }
+
+    return width;
+}
+
+
+float GetTextWidth(
+    InputState& state,
+    float control_height,
+    float left_units,
+    float right_units)
+{
+    const float scale =
+        control_height / kControlUnits;
+
+    const float horizontal_frame =
+        state.input->GetBox()
+            .GetFrameSize(Rml::BoxArea::Padding).x;
+
+    return std::max(
+        1.0f,
+        GetBarTargetClientWidth(state) -
+        (left_units + right_units) * scale -
+        horizontal_frame);
+}
+
+
+/* ---------------------------------------------------------
+   MANUAL SCROLL RANGES
+--------------------------------------------------------- */
+
+float GetMaxInputScroll(const InputState& state)
+{
+    if (!state.input || !state.scroll || !state.first_line_shifted)
+        return 0.0f;
+
+    const float line_height =
+        state.input->GetLineHeight();
+
+    if (line_height <= 0.0f)
+        return 0.0f;
+
+    const int hidden_rows = std::max(
+        0,
+        state.last_line_count - state.last_max_rows);
+
+    if (hidden_rows <= 0)
+        return 0.0f;
+
+    const float logical_max =
+        static_cast<float>(hidden_rows) * line_height;
+
+    const float native_max = std::max(
+        0.0f,
+        state.scroll->GetScrollHeight() -
+        state.scroll->GetClientHeight());
+
+    return std::min(logical_max, native_max);
+}
+
+
+float GetMaxChatScroll(const InputState& state)
+{
+    if (!state.chat)
+        return 0.0f;
+
+    return std::max(
+        0.0f,
+        state.chat->GetScrollHeight() -
+        state.chat->GetClientHeight());
+}
+
+
+/* ---------------------------------------------------------
+   VSYNC-LOCKED SMOOTH SCROLL ENGINE (MOMENTUM + AUTO-GLIDE)
+--------------------------------------------------------- */
+
+void StepScrollAnimationTask(void*);
+
+void ScheduleScrollAnimation(InputState& state)
+{
+    if (state.anim_posted ||
+        state.anim_mode == ScrollAnimMode::None)
+    {
+        return;
+    }
+
+    if (Ultron_PostToUI(&StepScrollAnimationTask, nullptr))
+    {
+        state.anim_posted = true;
+    }
+}
+
+
+void StartMomentumScroll(
+    InputState& state,
+    TouchTarget target,
+    float velocity_px_per_sec)
+{
+    if (target != TouchTarget::InputScroll &&
+        target != TouchTarget::ChatArea)
+    {
+        return;
+    }
+
+    const float dp_ratio = GetDpRatio(state);
+    const float min_fling_velocity = 110.0f * dp_ratio;
+
+    if (std::fabs(velocity_px_per_sec) < min_fling_velocity)
+    {
+        StopScrollAnimation(state);
+        return;
+    }
+
+    const float max_fling_velocity = 3600.0f * dp_ratio;
+    const float clamped_velocity = std::clamp(
+        velocity_px_per_sec,
+        -max_fling_velocity,
+        max_fling_velocity);
+
+    const float current_scroll =
+        target == TouchTarget::InputScroll
+        ? (state.scroll ? state.scroll->GetScrollTop() : 0.0f)
+        : (state.chat ? state.chat->GetScrollTop() : 0.0f);
+
+    state.anim_mode = ScrollAnimMode::Momentum;
+    state.anim_target = target;
+    state.anim_goal_is_bottom = false;
+    state.anim_scroll_pos = current_scroll;
+    state.anim_velocity = clamped_velocity;
+    state.anim_last_ms = SDL_GetTicks();
+
+    ScheduleScrollAnimation(state);
+}
+
+
+void StartSmoothScrollToBottom(InputState& state)
+{
+    if (!state.chat)
+        return;
+
+    const float goal_scroll = GetMaxChatScroll(state);
+    const float current_scroll = state.chat->GetScrollTop();
+
+    if (std::fabs(goal_scroll - current_scroll) <= kGeometryEpsilon)
+    {
+        StopScrollAnimation(state);
+        state.chat->SetScrollTop(goal_scroll);
+        return;
+    }
+
+    state.anim_mode = ScrollAnimMode::EaseToTarget;
+    state.anim_target = TouchTarget::ChatArea;
+    state.anim_goal_is_bottom = true;
+    state.anim_scroll_pos = current_scroll;
+    state.anim_goal_scroll = goal_scroll;
+    state.anim_velocity = 0.0f;
+    state.anim_last_ms = SDL_GetTicks();
+
+    ScheduleScrollAnimation(state);
+}
+
+
+void StepScrollAnimation(InputState& state)
+{
+    state.anim_posted = false;
+
+    if (state.anim_mode == ScrollAnimMode::None ||
+        !state.document ||
+        !state.document->IsVisible())
+    {
+        StopScrollAnimation(state);
+        return;
+    }
+
+    Rml::Element* container =
+        state.anim_target == TouchTarget::InputScroll
+        ? state.scroll
+        : state.chat;
+
+    if (!container)
+    {
+        StopScrollAnimation(state);
+        return;
+    }
+
+    const float max_scroll =
+        state.anim_target == TouchTarget::InputScroll
+        ? GetMaxInputScroll(state)
+        : GetMaxChatScroll(state);
+
+    if (max_scroll <= kGeometryEpsilon)
+    {
+        container->SetScrollTop(0.0f);
+        StopScrollAnimation(state);
+        return;
+    }
+
+    const Uint64 now = SDL_GetTicks();
+    const Uint64 elapsed_ms =
+        now >= state.anim_last_ms ? (now - state.anim_last_ms) : 0;
+
+    if (elapsed_ms > 180)
+    {
+        StopScrollAnimation(state);
+        return;
+    }
+
+    if (elapsed_ms == 0)
+    {
+        ScheduleScrollAnimation(state);
+        return;
+    }
+
+    state.anim_last_ms = now;
+    const float dt = std::min(
+        static_cast<float>(elapsed_ms) * 0.001f,
+        0.05f);
+
+    if (state.anim_mode == ScrollAnimMode::Momentum)
+    {
+        // Frame-rate independent exponential deceleration.
+        const float decay = std::exp(-kMomentumFriction * dt);
+        const float delta =
+            state.anim_velocity * (1.0f - decay) / kMomentumFriction;
+
+        state.anim_scroll_pos += delta;
+        state.anim_velocity *= decay;
+
+        bool hit_edge = false;
+
+        if (state.anim_scroll_pos <= 0.0f)
+        {
+            state.anim_scroll_pos = 0.0f;
+            hit_edge = true;
+        }
+        else if (state.anim_scroll_pos >= max_scroll)
+        {
+            state.anim_scroll_pos = max_scroll;
+            hit_edge = true;
+        }
+
+        container->SetScrollTop(state.anim_scroll_pos);
+
+        if (state.anim_target == TouchTarget::InputScroll && state.input)
+        {
+            state.input->SetScrollTop(0.0f);
+        }
+
+        const float stop_threshold = 18.0f * GetDpRatio(state);
+
+        if (hit_edge || std::fabs(state.anim_velocity) < stop_threshold)
+        {
+            StopScrollAnimation(state);
+            return;
+        }
+
+        ScheduleScrollAnimation(state);
+        return;
+    }
+
+    if (state.anim_mode == ScrollAnimMode::EaseToTarget)
+    {
+        const float goal =
+            state.anim_goal_is_bottom
+            ? max_scroll
+            : std::clamp(state.anim_goal_scroll, 0.0f, max_scroll);
+
+        const float alpha =
+            1.0f - std::exp(-kAutoScrollSnappiness * dt);
+
+        state.anim_scroll_pos +=
+            (goal - state.anim_scroll_pos) * alpha;
+
+        if (std::fabs(goal - state.anim_scroll_pos) <= kGeometryEpsilon)
+        {
+            container->SetScrollTop(goal);
+            StopScrollAnimation(state);
+            return;
+        }
+
+        container->SetScrollTop(state.anim_scroll_pos);
+        ScheduleScrollAnimation(state);
+    }
+}
+
+
+void StepScrollAnimationTask(void*)
+{
+    StepScrollAnimation(State());
+}
+
+
+/* ---------------------------------------------------------
+   SCROLL SYNC (#input-scroll)
+
+   Textarea itself stays pinned at (0, 0).
+   Only the outer #input-scroll container scrolls 1 row at a time:
+       4 lines -> 0 hidden rows
+       5 lines -> 1 hidden row
+       6 lines -> 2 hidden rows
+--------------------------------------------------------- */
+
+void SyncScroll(
+    InputState& state,
+    bool force_top,
+    bool follow_end)
+{
+    if (!state.scroll || !state.input)
+        return;
+
+    if (state.anim_target == TouchTarget::InputScroll)
+    {
+        StopScrollAnimation(state);
+    }
+
+    // Keep textarea internal scroll pinned at top-left.
+    state.input->SetScrollTop(0.0f);
+    state.input->SetScrollLeft(0.0f);
+
+    if (force_top)
+    {
+        state.scroll->SetScrollTop(0.0f);
+        return;
+    }
+
+    const float line_height =
+        state.input->GetLineHeight();
+
+    if (line_height <= 0.0f)
+        return;
+
+    const int hidden_rows = std::max(
+        0,
+        state.last_line_count - state.last_max_rows);
+
+    const float current_top =
+        state.scroll->GetScrollTop();
+
+    if (hidden_rows == 0)
+    {
+        if (current_top > kGeometryEpsilon)
+            state.scroll->SetScrollTop(0.0f);
+
+        return;
+    }
+
+    const float target =
+        static_cast<float>(hidden_rows) * line_height;
+
+    if (follow_end)
+    {
+        const float max_scroll = std::max(
+            0.0f,
+            state.scroll->GetScrollHeight() -
+            state.scroll->GetClientHeight());
+
+        if (max_scroll + kGeometryEpsilon < target &&
+            state.document)
+        {
+            state.document->UpdateDocument();
+        }
+
+        if (std::fabs(current_top - target) > kGeometryEpsilon)
+        {
+            state.scroll->SetScrollTop(target);
+        }
+    }
+    else if (current_top > target + kGeometryEpsilon)
+    {
+        state.scroll->SetScrollTop(target);
+    }
+}
+
+
+/* ---------------------------------------------------------
+   RESET MULTILINE
+--------------------------------------------------------- */
+
+void ResetMultiline(InputState& state)
+{
+    if (state.touch_target == TouchTarget::InputScroll)
+    {
+        ResetTouchScroll(state);
+    }
+
+    if (state.anim_target == TouchTarget::InputScroll)
+    {
+        StopScrollAnimation(state);
+    }
+
+    state.first_line_shifted = false;
+
+    state.last_line_count = 0;
+    state.last_max_rows = 1;
+
+    state.last_control_height = 0.0f;
+    state.last_panel_width = 0.0f;
+
+    state.last_scroll_height = -1.0f;
+    state.last_textarea_height = -1.0f;
+    state.last_bar_height = -1.0f;
+
+    state.last_value.clear();
+
+    if (state.word_break_configured)
+    {
+        state.input->SetProperty(
+            "word-break",
+            "break-word");
+    }
+
+    state.word_break_configured = false;
+
+    SetClass(
+        state.bar,
+        kBarId,
+        "multiline",
+        false);
+
+    state.scroll->RemoveProperty("width");
+    state.scroll->RemoveProperty("height");
+
+    state.input->RemoveProperty("width");
+    state.input->RemoveProperty("height");
+
+    state.bar->RemoveProperty("height");
+
+    state.scroll->SetScrollTop(0.0f);
+    state.scroll->SetScrollLeft(0.0f);
+
+    state.input->SetScrollTop(0.0f);
+    state.input->SetScrollLeft(0.0f);
+
+    SyncViewportAndChatLayout(state, false);
+}
+
+
+/* ---------------------------------------------------------
+   WING EXPAND / COLLAPSE TOGGLE
+--------------------------------------------------------- */
+
+void ToggleBarExpanded(InputState& state)
+{
+    if (!state.bar || !state.input)
+        return;
+
+    const bool expand = !IsBarExpanded(state);
+
+    Ultron_SetElementClass(
+        kBarId,
+        "expanded",
+        expand);
+
+    if (expand)
+    {
+        state.input->Focus();
+    }
+    else
+    {
+        CancelPendingLongPress(state);
+        DismissKeyboard(state);
+
+        if (state.touch_target == TouchTarget::InputScroll)
+            ResetTouchScroll(state);
+
+        if (state.anim_target == TouchTarget::InputScroll)
+            StopScrollAnimation(state);
+    }
+}
+
+
+/* ---------------------------------------------------------
+   LONG-PRESS EDIT LIFECYCLE (EXPANDED PANEL ONLY)
+
+   - BeginEditMessage: only active while #input-bar is expanded.
+     Backs up the selected bubble and all bubbles below it,
+     removes them from #chat-area, and loads the selected text
+     into #message-input.
+   - CancelEdit: restores the selected bubble and all bubbles
+     below it in exact original order if input is cleared.
+--------------------------------------------------------- */
+
+void CancelEdit(
+    InputState& state,
+    bool restore_scroll)
+{
+    if (!state.edit_active)
+        return;
+
+    state.edit_active = false;
+
+    std::vector<Rml::String> backup =
+        std::move(state.edit_backup_texts);
+    state.edit_backup_texts.clear();
+
+    if (backup.empty() || !state.document || !state.chat)
+        return;
+
+    ConfigureChatArea(state);
+
+    for (const Rml::String& text : backup)
+    {
+        AppendChatBubble(state, text);
+    }
+
+    state.document->UpdateDocument();
+    HideNativeScrollbars(state.chat);
+
+    RelayoutAllChatBubbles(state);
+
+    state.document->UpdateDocument();
+    HideNativeScrollbars(state.chat);
+
+    if (restore_scroll)
+    {
+        StopScrollAnimation(state);
+        const float clamped_scroll = std::clamp(
+            state.edit_saved_scroll_top,
+            0.0f,
+            GetMaxChatScroll(state));
+        state.chat->SetScrollTop(clamped_scroll);
+    }
+}
+
+
+void BeginEditMessage(
+    InputState& state,
+    Rml::Element* target_bubble)
+{
+    if (!state.document ||
+        !IsBarExpanded(state) ||
+        !state.chat ||
+        !state.input ||
+        !target_bubble)
+    {
+        return;
+    }
+
+    // Restore any active edit session first so nothing is lost before
+    // switching to a newly selected message.
+    if (state.edit_active)
+    {
+        CancelEdit(state, false);
+    }
+
+    std::vector<Rml::Element*> to_remove;
+    std::vector<Rml::String> backup_texts;
+
+    bool found_target = false;
+    const int child_count = state.chat->GetNumChildren(false);
+
+    for (int i = 0; i < child_count; ++i)
+    {
+        Rml::Element* child = state.chat->GetChild(i);
+
+        if (!child || !child->IsClassSet("chat-message"))
+            continue;
+
+        if (child == target_bubble)
+        {
+            found_target = true;
+        }
+
+        if (found_target)
+        {
+            to_remove.push_back(child);
+            backup_texts.push_back(GetBubbleText(child));
+        }
+    }
+
+    if (!found_target || backup_texts.empty())
+        return;
+
+    StopScrollAnimation(state);
+    state.edit_saved_scroll_top = state.chat->GetScrollTop();
+
+    const Rml::String selected_text = backup_texts.front();
+
+    for (Rml::Element* element : to_remove)
+    {
+        state.chat->RemoveChild(element);
+    }
+
+    state.edit_backup_texts = std::move(backup_texts);
+    state.edit_active = true;
+
+    struct EditEntryGuard
+    {
+        bool& flag;
+
+        explicit EditEntryGuard(bool& value)
+            : flag(value)
+        {
+            flag = true;
+        }
+
+        ~EditEntryGuard()
+        {
+            flag = false;
+        }
+    };
+
+    EditEntryGuard entry_guard(state.entering_edit);
+
+    ResetMultiline(state);
+
+    SDL_Window* window = SDL_GetKeyboardFocus();
+
+    if (window != nullptr)
+    {
+        SDL_ClearComposition(window);
+    }
+
+    state.input->SetValue(selected_text);
+    state.document->UpdateDocument();
+
+    UpdateInput(state);
+    state.document->UpdateDocument();
+
+    // If the soft keyboard was dismissed while #input-bar stayed expanded,
+    // cycle focus so Android brings it up cleanly without flickering if open.
+    if (window != nullptr && !SDL_ScreenKeyboardShown(window))
+    {
+        if (Rml::Context* context = state.document->GetContext();
+            context != nullptr && context->GetFocusElement() == state.input)
+        {
+            state.input->Blur();
+        }
+    }
+
+    state.input->Focus();
+
+    const int end_pos = static_cast<int>(selected_text.size());
+    state.input->SetSelectionRange(end_pos, end_pos);
+
+    SyncScroll(state, false, true);
+
+    const float max_chat_scroll = GetMaxChatScroll(state);
+
+    if (state.chat->GetScrollTop() > max_chat_scroll)
+    {
+        state.chat->SetScrollTop(max_chat_scroll);
+    }
+}
+
+
+void StepLongPressTask(void*);
+
+void ScheduleLongPressCheck(InputState& state)
+{
+    if (state.long_press_posted || !state.long_press_pending)
+        return;
+
+    if (Ultron_PostToUI(&StepLongPressTask, nullptr))
+    {
+        state.long_press_posted = true;
+    }
+}
+
+
+void StepLongPress(InputState& state)
+{
+    state.long_press_posted = false;
+
+    if (!state.long_press_pending ||
+        !state.touch_active ||
+        state.touch_target != TouchTarget::ChatArea ||
+        state.is_scrolling ||
+        state.touch_moved ||
+        !state.long_press_bubble ||
+        !IsBarExpanded(state) ||
+        !state.document ||
+        !state.document->IsVisible())
+    {
+        CancelPendingLongPress(state);
+        return;
+    }
+
+    const Uint64 now = SDL_GetTicks();
+
+    if (now >= state.long_press_start_ms &&
+        now - state.long_press_start_ms >= kLongPressDurationMs)
+    {
+        Rml::Element* target_bubble = state.long_press_bubble;
+        CancelPendingLongPress(state);
+        state.long_press_triggered = true;
+        BeginEditMessage(state, target_bubble);
+        return;
+    }
+
+    ScheduleLongPressCheck(state);
+}
+
+
+void StepLongPressTask(void*)
+{
+    StepLongPress(State());
+}
+
+
+/* ---------------------------------------------------------
+   SEND CURRENT MESSAGE (#send-button arrow)
+
+   Sends the message FIRST on single tap, auto-scrolls chat
+   to keep the new bubble visible, and THEN dismisses the
+   soft keyboard so #input-bar (and bottom messages) glide
+   smoothly back down together.
+--------------------------------------------------------- */
+
+void SendCurrentMessage(InputState& state)
+{
+    if (!state.document ||
+        !IsBarExpanded(state) ||
+        !state.chat ||
+        !state.input)
+    {
+        return;
+    }
+
+    const Rml::String message =
+        TrimMessage(state.input->GetValue());
+
+    if (message.empty())
+        return;
+
+    // Commit edit permanently before clearing input so SetValue("")
+    // does not trigger CancelEdit.
+    if (state.edit_active)
+    {
+        state.edit_active = false;
+        state.edit_backup_texts.clear();
+    }
+
+    ConfigureChatArea(state);
+
+    Rml::Element* appended_bubble =
+        AppendChatBubble(state, message);
+
+    state.input->SetValue("");
+    ResetMultiline(state);
+    SetClass(state.bar, kBarId, "has-text", false);
+
+    // First layout pass resolves font size, padding, and chat-area width.
+    state.document->UpdateDocument();
+    HideNativeScrollbars(state.chat);
+
+    const float chat_width = GetChatContentWidth(state);
+
+    if (std::fabs(chat_width - state.last_chat_width) > kGeometryEpsilon)
+    {
+        RelayoutAllChatBubbles(state);
+    }
+    else if (appended_bubble != nullptr)
+    {
+        LayoutChatBubble(appended_bubble, chat_width);
+    }
+
+    // Second layout pass locks in exact horizontal bubble heights & scrollHeight.
+    state.document->UpdateDocument();
+    HideNativeScrollbars(state.chat);
+
+    // Smoothly bring the newly sent message into view, then dismiss keyboard
+    // so #input-bar and latest messages glide back down smoothly together.
+    StartSmoothScrollToBottom(state);
+    DismissKeyboard(state);
+}
+
+
+/* ---------------------------------------------------------
+   APPLY MULTILINE GEOMETRY
+
+   #input-scroll caps at maximum_rows (4).
+   #message-input always grows to (line_count + 1) rows once
+   at/above maximum_rows so it NEVER overflows internally.
+   #chat-area adjusts strictly from the bottom via
+   SyncViewportAndChatLayout so top messages stay anchored
+   and bottom messages never hide under #input-bar.
+--------------------------------------------------------- */
+
+void ApplyMultilineLayout(
+    InputState& state,
+    int line_count,
+    float control_height,
+    float full_text_width)
+{
+    const float padding_height =
+        control_height * (1.23f / kControlUnits);
+
+    const float maximum_text_height =
+        control_height * (30.15f / kControlUnits);
+
+    const float extra_gap =
+        control_height * (kExtraGap / kControlUnits);
+
+    const float line_height =
+        state.input->GetLineHeight();
+
+    if (line_height <= 0.0f)
+        return;
+
+    const int maximum_rows = std::max(
+        1,
+        static_cast<int>(
+            std::floor(
+                (maximum_text_height - padding_height) /
+                    line_height +
+                0.05f)));
+
+    const int clamped_lines = std::max(line_count, 1);
+
+    const int visible_rows = std::min(
+        clamped_lines,
+        maximum_rows);
+
+    const int textarea_rows =
+        clamped_lines >= maximum_rows
+        ? clamped_lines + 1
+        : visible_rows;
+
+    const float scroll_box_height =
+        static_cast<float>(visible_rows) * line_height;
+
+    const float textarea_height =
+        static_cast<float>(textarea_rows) * line_height;
+
+    const float text_height =
+        scroll_box_height + padding_height;
+
+    const float bar_height =
+        text_height +
+        control_height +
+        extra_gap;
+
+    const bool width_changed =
+        std::fabs(
+            full_text_width -
+            state.last_panel_width) > kGeometryEpsilon;
+
+    const bool scroll_height_changed =
+        std::fabs(
+            scroll_box_height -
+            state.last_scroll_height) > kGeometryEpsilon;
+
+    const bool textarea_height_changed =
+        std::fabs(
+            textarea_height -
+            state.last_textarea_height) > kGeometryEpsilon;
+
+    const bool bar_height_changed =
+        std::fabs(
+            bar_height -
+            state.last_bar_height) > kGeometryEpsilon;
+
+    if (width_changed)
+    {
+        state.scroll->SetProperty(
+            "width",
+            Pixels(full_text_width));
+
+        state.input->SetProperty(
+            "width",
+            Pixels(full_text_width));
+
+        state.last_panel_width = full_text_width;
+    }
+
+    if (scroll_height_changed)
+    {
+        state.scroll->SetProperty(
+            "height",
+            Pixels(scroll_box_height));
+
+        state.last_scroll_height = scroll_box_height;
+    }
+
+    if (textarea_height_changed)
+    {
+        state.input->SetProperty(
+            "height",
+            Pixels(textarea_height));
+
+        state.last_textarea_height = textarea_height;
+    }
+
+    if (bar_height_changed)
+    {
+        state.bar->SetProperty(
+            "height",
+            Pixels(bar_height));
+
+        state.last_bar_height = bar_height;
+    }
+
+    state.last_line_count = clamped_lines;
+    state.last_max_rows = maximum_rows;
+    state.last_control_height = control_height;
+
+    SyncViewportAndChatLayout(state, false);
+}
+
+
+/* ---------------------------------------------------------
+   INPUT UPDATE
+--------------------------------------------------------- */
+
+void UpdateInput(InputState& state)
+{
+    if (state.updating ||
+        !state.input ||
+        !state.scroll ||
+        !state.bar ||
+        !state.wing_hit ||
+        !state.chat)
+    {
+        return;
+    }
+
+    struct UpdateGuard
+    {
+        bool& flag;
+
+        explicit UpdateGuard(bool& value)
+            : flag(value)
+        {
+            flag = true;
+        }
+
+        ~UpdateGuard()
+        {
+            flag = false;
+        }
+    };
+
+    UpdateGuard guard(state.updating);
+
+    const Rml::String value =
+        state.input->GetValue();
+
+    SetClass(
+        state.bar,
+        kBarId,
+        "has-text",
+        HasVisibleText(value));
+
+    if (value.empty())
+    {
+        ResetMultiline(state);
+
+        // Completely clearing the input bar cancels active editing
+        // and restores the original message plus all messages below it.
+        if (state.edit_active && !state.entering_edit)
+        {
+            CancelEdit(state, true);
+        }
+
+        return;
+    }
+
+    Rml::ElementText* text_element =
+        GetTextElement(state.input);
+
+    if (!text_element)
+        return;
+
+    const float control_height =
+        state.wing_hit->GetOffsetHeight();
+
+    if (control_height <= 0.0f)
+        return;
+
+    const float cursor_width =
+        std::round(
+            Rml::ElementUtilities::
+                GetDensityIndependentPixelRatio(text_element));
+
+    bool just_shifted = false;
+
+    /* FIRST LINE */
+
+    if (!state.first_line_shifted)
+    {
+        const float first_line_width =
+            GetTextWidth(
+                state,
+                control_height,
+                kFirstLeft,
+                kFirstRight);
+
+        const bool reached_width =
+            IsFirstLineReadyToShift(
+                text_element,
+                first_line_width,
+                cursor_width);
+
+        const bool already_wrapped =
+            !reached_width && HasNativeWrapped(state);
+
+        if (!reached_width && !already_wrapped)
+        {
+            state.last_value = value;
+            return;
+        }
+
+        state.first_line_shifted = true;
+        just_shifted = true;
+
+        SetClass(
+            state.bar,
+            kBarId,
