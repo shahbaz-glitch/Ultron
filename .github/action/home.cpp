@@ -2561,3 +2561,691 @@ void UpdateInput(InputState& state)
         SetClass(
             state.bar,
             kBarId,
+            "multiline",
+            true);
+
+        ConfigureMultilineWordBreak(state);
+    }
+
+    /* FULL-WIDTH MULTILINE */
+
+    const float full_width =
+        GetTextWidth(
+            state,
+            control_height,
+            kMultilineLeft,
+            kMultilineRight);
+
+    const bool responsive_size_changed =
+        std::fabs(
+            control_height -
+            state.last_control_height) > kGeometryEpsilon ||
+
+        std::fabs(
+            full_width -
+            state.last_panel_width) > kGeometryEpsilon;
+
+    const int corrected_line_count =
+        CountWrappedLines(
+            text_element,
+            full_width,
+            cursor_width);
+
+    const bool append_only =
+        IsAppendOnly(state.last_value, value);
+
+    int final_line_count = corrected_line_count;
+
+    if (append_only && !responsive_size_changed)
+    {
+        final_line_count = std::max(
+            final_line_count,
+            state.last_line_count);
+    }
+
+    const bool line_count_changed =
+        final_line_count != state.last_line_count;
+
+    if (just_shifted ||
+        line_count_changed ||
+        responsive_size_changed)
+    {
+        ApplyMultilineLayout(
+            state,
+            final_line_count,
+            control_height,
+            full_width);
+    }
+
+    SyncScroll(
+        state,
+        just_shifted && final_line_count == 1,
+        append_only);
+
+    state.last_value = value;
+}
+
+
+/* ---------------------------------------------------------
+   FLING VELOCITY COMPUTATION
+--------------------------------------------------------- */
+
+float ComputeFlingVelocity(
+    const InputState& state,
+    Uint64 release_ms)
+{
+    if (state.velocity_sample_count < 2)
+        return 0.0f;
+
+    // If finger paused before lifting, stop cleanly without drifting.
+    if (release_ms > state.last_motion_ms &&
+        release_ms - state.last_motion_ms > kFlingStationaryCutoffMs)
+    {
+        return 0.0f;
+    }
+
+    const TouchSample& newest =
+        state.velocity_samples[state.velocity_sample_count - 1];
+
+    const TouchSample* oldest = &newest;
+
+    for (size_t i = state.velocity_sample_count; i-- > 0;)
+    {
+        const TouchSample& sample = state.velocity_samples[i];
+
+        if (newest.time_ms >= sample.time_ms &&
+            newest.time_ms - sample.time_ms <= kVelocityWindowMs)
+        {
+            oldest = &sample;
+        }
+        else
+        {
+            break;
+        }
+    }
+
+    if (newest.time_ms <= oldest->time_ms)
+        return 0.0f;
+
+    const float dt_sec =
+        static_cast<float>(newest.time_ms - oldest->time_ms) * 0.001f;
+
+    if (dt_sec < 0.004f)
+        return 0.0f;
+
+    const float dy = newest.y - oldest->y;
+    return -dy / dt_sec;
+}
+
+
+/* ---------------------------------------------------------
+   MOBILE TOUCH HANDLER
+
+   - Captures #send-button and #wing-hit BEFORE RmlUi blurs
+     #message-input so single-tap send ALWAYS fires immediately
+     even while the Android soft keyboard is open.
+   - Isolates touch dragging from RmlUi's desktop mouse-drag
+     selection, drives 1:1 finger scrolling + VSync momentum,
+     and detects 650ms long-press on bubbles when expanded.
+--------------------------------------------------------- */
+
+bool HandleTouchScrollEvent(
+    const SDL_Event* event,
+    void*)
+{
+    if (!event)
+        return false;
+
+    InputState& state = State();
+
+    if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND)
+    {
+        state.app_in_background = true;
+        StopScrollAnimation(state);
+        ResetTouchScroll(state);
+        return false;
+    }
+
+    if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND)
+    {
+        state.app_in_background = false;
+        state.insets_last_ms = 0;
+        EnsureInsetsMonitor(state);
+        return false;
+    }
+
+    if (event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
+    {
+        if (state.document && state.document->IsVisible() && state.chat)
+        {
+            state.document->UpdateDocument();
+            SyncViewportAndChatLayout(state, false);
+            RelayoutAllChatBubbles(state);
+        }
+
+        return false;
+    }
+
+    if (event->type == SDL_EVENT_FINGER_CANCELED)
+    {
+        if (state.touch_active &&
+            event->tfinger.touchID == state.touch_id &&
+            event->tfinger.fingerID == state.finger_id)
+        {
+            ResetTouchScroll(state);
+            return true;
+        }
+
+        return false;
+    }
+
+    if (!state.document ||
+        !state.document->IsVisible() ||
+        !state.bar ||
+        !state.wing_hit ||
+        !state.scroll ||
+        !state.send_button ||
+        !state.chat ||
+        !state.input)
+    {
+        return false;
+    }
+
+    Rml::Context* context = state.document->GetContext();
+
+    if (!context)
+        return false;
+
+    const Rml::Vector2i dims = context->GetDimensions();
+
+    if (dims.x <= 0 || dims.y <= 0)
+        return false;
+
+    const float x =
+        event->tfinger.x * static_cast<float>(dims.x);
+
+    const float y =
+        event->tfinger.y * static_cast<float>(dims.y);
+
+    const auto is_point_inside =
+        [x, y](Rml::Element* element, float pad)
+    {
+        if (!element)
+            return false;
+
+        const Rml::Vector2f box_pos =
+            element->GetAbsoluteOffset(Rml::BoxArea::Border);
+
+        const Rml::Vector2f box_size =
+            element->GetBox().GetSize(Rml::BoxArea::Border);
+
+        if (box_size.x <= 0.0f || box_size.y <= 0.0f)
+            return false;
+
+        return x >= box_pos.x - pad &&
+               x <= box_pos.x + box_size.x + pad &&
+               y >= box_pos.y - pad &&
+               y <= box_pos.y + box_size.y + pad;
+    };
+
+    const float control_height =
+        state.wing_hit->GetOffsetHeight();
+
+    if (event->type == SDL_EVENT_FINGER_DOWN)
+    {
+        if (state.touch_active)
+            return false;
+
+        TouchTarget target = TouchTarget::None;
+        float start_scroll_top = 0.0f;
+
+        const float send_pad = std::max(8.0f, control_height * 0.18f);
+
+        // Priority 1: #send-button (when text is ready to send) so RmlUi
+        // never blurs #message-input and drops the bar before FINGER_UP.
+        if (IsBarExpanded(state) &&
+            HasVisibleText(state.input->GetValue()) &&
+            is_point_inside(state.send_button, send_pad))
+        {
+            target = TouchTarget::SendButton;
+        }
+        // Priority 2: #wing-hit so tapping wing while keyboard is open
+        // toggles cleanly on the very first tap.
+        else if (is_point_inside(state.wing_hit, 0.0f))
+        {
+            target = TouchTarget::WingHit;
+        }
+        else if (IsBarExpanded(state) &&
+                 is_point_inside(state.scroll, 0.0f))
+        {
+            target = TouchTarget::InputScroll;
+            start_scroll_top = state.scroll->GetScrollTop();
+        }
+        else if (is_point_inside(state.chat, 0.0f))
+        {
+            target = TouchTarget::ChatArea;
+            start_scroll_top = state.chat->GetScrollTop();
+        }
+
+        if (target == TouchTarget::None)
+            return false;
+
+        const bool was_gliding =
+            (target == TouchTarget::InputScroll ||
+             target == TouchTarget::ChatArea) &&
+            state.anim_mode == ScrollAnimMode::Momentum &&
+            state.anim_target == target &&
+            std::fabs(state.anim_velocity) > 80.0f * GetDpRatio(state);
+
+        if (state.anim_target == target)
+        {
+            StopScrollAnimation(state);
+        }
+
+        const Uint64 now = SDL_GetTicks();
+
+        state.touch_target = target;
+        state.touch_active = true;
+        state.is_scrolling = false;
+        state.touch_moved = false;
+        state.caught_momentum = was_gliding;
+        state.long_press_triggered = false;
+        state.touch_id = event->tfinger.touchID;
+        state.finger_id = event->tfinger.fingerID;
+        state.touch_start_x = x;
+        state.touch_start_y = y;
+        state.touch_start_scroll_top = start_scroll_top;
+        state.last_motion_ms = now;
+        state.velocity_sample_count = 0;
+
+        if (target == TouchTarget::InputScroll ||
+            target == TouchTarget::ChatArea)
+        {
+            PushVelocitySample(state, now, y);
+        }
+
+        // Long-press to edit is enabled only while #input-bar is expanded
+        // and the user isn't catching an active momentum scroll.
+        if (target == TouchTarget::ChatArea &&
+            IsBarExpanded(state) &&
+            !was_gliding)
+        {
+            if (Rml::Element* bubble = FindChatBubbleAtPoint(state, x, y))
+            {
+                state.long_press_pending = true;
+                state.long_press_start_ms = now;
+                state.long_press_bubble = bubble;
+                ScheduleLongPressCheck(state);
+            }
+            else
+            {
+                CancelPendingLongPress(state);
+            }
+        }
+        else
+        {
+            CancelPendingLongPress(state);
+        }
+
+        return true;
+    }
+
+    if (!state.touch_active ||
+        event->tfinger.touchID != state.touch_id ||
+        event->tfinger.fingerID != state.finger_id)
+    {
+        return false;
+    }
+
+    if (event->type == SDL_EVENT_FINGER_MOTION)
+    {
+        if (state.touch_target == TouchTarget::SendButton ||
+            state.touch_target == TouchTarget::WingHit)
+        {
+            return true;
+        }
+
+        if (state.long_press_triggered)
+            return true;
+
+        const Uint64 now = SDL_GetTicks();
+        state.last_motion_ms = now;
+        PushVelocitySample(state, now, y);
+
+        const float drag_threshold = std::max(
+            10.0f,
+            control_height * 0.11f);
+
+        const float dx = x - state.touch_start_x;
+        const float dy = y - state.touch_start_y;
+
+        const float max_scroll =
+            state.touch_target == TouchTarget::InputScroll
+            ? GetMaxInputScroll(state)
+            : GetMaxChatScroll(state);
+
+        if (!state.is_scrolling)
+        {
+            if (std::fabs(dx) >= drag_threshold ||
+                std::fabs(dy) >= drag_threshold)
+            {
+                state.touch_moved = true;
+                CancelPendingLongPress(state);
+            }
+
+            if (max_scroll > kGeometryEpsilon &&
+                std::fabs(dy) >= drag_threshold)
+            {
+                state.is_scrolling = true;
+                CancelPendingLongPress(state);
+                state.touch_start_y = y;
+                state.touch_start_scroll_top =
+                    state.touch_target == TouchTarget::InputScroll
+                    ? state.scroll->GetScrollTop()
+                    : state.chat->GetScrollTop();
+            }
+
+            return true;
+        }
+
+        if (max_scroll <= kGeometryEpsilon)
+            return true;
+
+        const float delta_y = y - state.touch_start_y;
+        const float target_scroll = std::clamp(
+            state.touch_start_scroll_top - delta_y,
+            0.0f,
+            max_scroll);
+
+        if (state.touch_target == TouchTarget::InputScroll)
+        {
+            state.scroll->SetScrollTop(target_scroll);
+            state.input->SetScrollTop(0.0f);
+        }
+        else if (state.touch_target == TouchTarget::ChatArea)
+        {
+            state.chat->SetScrollTop(target_scroll);
+        }
+
+        return true;
+    }
+
+    if (event->type == SDL_EVENT_FINGER_UP)
+    {
+        const TouchTarget target = state.touch_target;
+
+        if (target == TouchTarget::SendButton)
+        {
+            const float release_slop = std::max(18.0f, control_height * 0.45f);
+            const bool still_on_button =
+                is_point_inside(state.send_button, release_slop);
+
+            ResetTouchScroll(state);
+
+            if (still_on_button)
+            {
+                SendCurrentMessage(state);
+            }
+
+            return true;
+        }
+
+        if (target == TouchTarget::WingHit)
+        {
+            const float release_slop = std::max(14.0f, control_height * 0.30f);
+            const bool still_on_wing =
+                is_point_inside(state.wing_hit, release_slop);
+
+            ResetTouchScroll(state);
+
+            if (still_on_wing)
+            {
+                ToggleBarExpanded(state);
+            }
+
+            return true;
+        }
+
+        if (state.long_press_triggered)
+        {
+            ResetTouchScroll(state);
+            return true;
+        }
+
+        const Uint64 now = SDL_GetTicks();
+        const bool was_scrolling = state.is_scrolling;
+        const bool was_moved = state.touch_moved;
+        const bool was_catching = state.caught_momentum;
+        const float tap_x = state.touch_start_x;
+        const float tap_y = state.touch_start_y;
+        const float fling_velocity =
+            was_scrolling ? ComputeFlingVelocity(state, now) : 0.0f;
+
+        ResetTouchScroll(state);
+
+        if (was_scrolling)
+        {
+            StartMomentumScroll(state, target, fling_velocity);
+        }
+        else if (!was_moved && !was_catching)
+        {
+            // Forward clean taps only (never drags or momentum catches).
+            const int px = static_cast<int>(std::round(tap_x));
+            const int py = static_cast<int>(std::round(tap_y));
+
+            context->ProcessMouseMove(px, py, 0);
+            context->ProcessMouseButtonDown(0, 0);
+            context->ProcessMouseButtonUp(0, 0);
+
+            if (target == TouchTarget::InputScroll)
+            {
+                if (SDL_Window* window = SDL_GetKeyboardFocus();
+                    window != nullptr &&
+                    !SDL_ScreenKeyboardShown(window) &&
+                    context->GetFocusElement() == state.input)
+                {
+                    state.input->Blur();
+                }
+
+                if (context->GetFocusElement() != state.input)
+                {
+                    state.input->Focus();
+                }
+
+                ClearTextSelection(state);
+            }
+        }
+
+        return true;
+    }
+
+    return false;
+}
+
+
+/* ---------------------------------------------------------
+   SINGLE RML EVENT HANDLER
+--------------------------------------------------------- */
+
+bool HandleRmlEvent(
+    Rml::Event* event,
+    void*)
+{
+    if (!event)
+        return false;
+
+    Rml::Element* target =
+        event->GetTargetElement();
+
+    if (!target)
+        return false;
+
+    const Rml::String& type = event->GetType();
+
+    /* DOCUMENT LOADED: BIND & LOCK CHAT AREA TOP IMMEDIATELY */
+
+    if (type == "load")
+    {
+        BindElements(target);
+        return false;
+    }
+
+    /* BLOCK DOUBLE-TAP WORD SELECTION INSIDE INPUT & CHAT */
+
+    if (type == "dblclick" &&
+        (IsInsideInput(target) || IsInsideElement(target, kChatId)))
+    {
+        ClearTextSelection(State());
+        return true;
+    }
+
+    /* WING CLICK (desktop mouse fallback) */
+
+    if (type == "click" &&
+        IsInsideElement(target, kWingHitId))
+    {
+        if (!BindElements(target))
+            return false;
+
+        ToggleBarExpanded(State());
+        return false;
+    }
+
+    /* SEND BUTTON (ARROW) CLICK (desktop mouse fallback) */
+
+    if (type == "click" &&
+        IsInsideElement(target, kSendButtonId))
+    {
+        if (!BindElements(target))
+            return false;
+
+        SendCurrentMessage(State());
+        return true;
+    }
+
+    /* TEXTAREA CHANGE */
+
+    if (type == "change" &&
+        target->GetId() == kInputId)
+    {
+        if (!BindElements(target))
+            return false;
+
+        UpdateInput(State());
+        return false;
+    }
+
+    /* ANIMATED RESIZE FINISHED */
+
+    if (type == "transitionend")
+    {
+        const Rml::String& id = target->GetId();
+
+        if (id == kInputId ||
+            id == kScrollId ||
+            id == kBarId ||
+            id == kChatId)
+        {
+            if (BindElements(target))
+            {
+                InputState& state = State();
+
+                if (state.first_line_shifted &&
+                    !state.updating)
+                {
+                    if (id == kBarId)
+                    {
+                        UpdateInput(state);
+                    }
+                    else
+                    {
+                        SyncScroll(state, false, false);
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    return false;
+}
+
+
+/* ---------------------------------------------------------
+   AUTOMATIC REGISTRATION
+--------------------------------------------------------- */
+
+bool RegisterObsidianWingChat()
+{
+    const bool click_registered =
+        Ultron_RegisterRmlEventHandler(
+            kModuleName,
+            "click",
+            &HandleRmlEvent);
+
+    const bool change_registered =
+        Ultron_RegisterRmlEventHandler(
+            kModuleName,
+            "change",
+            &HandleRmlEvent);
+
+    (void)Ultron_RegisterRmlEventHandler(
+        kModuleName,
+        "load",
+        &HandleRmlEvent);
+
+    (void)Ultron_RegisterRmlEventHandler(
+        kModuleName,
+        "transitionend",
+        &HandleRmlEvent);
+
+    (void)Ultron_RegisterRmlEventHandler(
+        kModuleName,
+        "dblclick",
+        &HandleRmlEvent);
+
+    (void)Ultron_RegisterEventHandler(
+        kModuleName,
+        SDL_EVENT_FINGER_DOWN,
+        &HandleTouchScrollEvent);
+
+    (void)Ultron_RegisterEventHandler(
+        kModuleName,
+        SDL_EVENT_FINGER_MOTION,
+        &HandleTouchScrollEvent);
+
+    (void)Ultron_RegisterEventHandler(
+        kModuleName,
+        SDL_EVENT_FINGER_UP,
+        &HandleTouchScrollEvent);
+
+    (void)Ultron_RegisterEventHandler(
+        kModuleName,
+        SDL_EVENT_FINGER_CANCELED,
+        &HandleTouchScrollEvent);
+
+    (void)Ultron_RegisterEventHandler(
+        kModuleName,
+        SDL_EVENT_WILL_ENTER_BACKGROUND,
+        &HandleTouchScrollEvent);
+
+    (void)Ultron_RegisterEventHandler(
+        kModuleName,
+        SDL_EVENT_DID_ENTER_FOREGROUND,
+        &HandleTouchScrollEvent);
+
+    (void)Ultron_RegisterEventHandler(
+        kModuleName,
+        SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED,
+        &HandleTouchScrollEvent);
+
+    return click_registered && change_registered;
+}
+
+
+[[maybe_unused]]
+const bool g_registered =
+    RegisterObsidianWingChat();
+
+} // namespace
