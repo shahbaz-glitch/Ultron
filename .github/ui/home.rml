@@ -20,14 +20,13 @@
 
     #slide-panel {
       position: absolute;
-      left: 0px;
+      left: 3.9%;
       top: 6%;
       width: 74.6%;
       height: 88%;
       box-sizing: border-box;
       border: 1dp #19313b;
-      border-left-width: 0dp;
-      border-radius: 0dp 60dp 60dp 0dp;
+      border-radius: 33dp 60dp 60dp 33dp;
       background-color: #020405;
       overflow: hidden;
       transition: transform 0.72s cubic-in-out;
@@ -35,7 +34,7 @@
 
     /* Closed state */
     #slide-panel.closed {
-      transform: translateX(-100%);
+      transform: translateX(-110%);
     }
 
     /* Integrated blue-cyan edge */
