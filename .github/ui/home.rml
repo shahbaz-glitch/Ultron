@@ -23,7 +23,7 @@
       left: 3.9%;
       top: 6%;
       width: 74.6%;
-      height: 88%;
+      height: 90%;
       box-sizing: border-box;
       border: 1dp #19313b;
       border-radius: 33dp 60dp 60dp 33dp;
