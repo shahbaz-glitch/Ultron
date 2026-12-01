@@ -29,6 +29,7 @@
       border-radius: 33dp 60dp 60dp 33dp;
       background-color: #020405;
       overflow: hidden;
+      transform: translateX(0%);
       transition: transform 0.72s cubic-in-out;
     }
 
@@ -96,7 +97,7 @@
 </head>
 <body>
   <div id="slide-stage">
-    <div id="slide-panel">
+    <div id="slide-panel" class="closed">
       <div id="slide-edge">
         <div id="slide-edge-core"></div>
       </div>
