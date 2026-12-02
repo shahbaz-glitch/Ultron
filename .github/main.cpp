@@ -118,11 +118,6 @@ void ResetPendingBackspaces()
 
 // -----------------------------------------------------------------------------
 // Android lifecycle event filter
-//
-// SDL may invoke an event filter on a thread other than the UI thread. Keep this
-// callback strictly atomic: do not call RmlUi, OpenGL, or window APIs from here.
-// The same events remain queued and are handled by HandleApplicationEvent() on
-// the main/UI thread for touch cancellation and other UI-owned cleanup.
 // -----------------------------------------------------------------------------
 
 #if defined(__ANDROID__)
@@ -155,7 +150,6 @@ bool SDLCALL AndroidLifecycleEventFilter(void*, SDL_Event* event)
             break;
     }
 
-    // Preserve the event in SDL's queue so the UI thread can perform cleanup.
     return true;
 }
 #endif
@@ -179,9 +173,6 @@ public:
 
         if (android_text_input_props_ != 0)
         {
-            // Android InputType: normal text class, multiline, no suggestions.
-            // TYPE_TEXT_VARIATION_FILTER is intentionally not used: it changes
-            // the keyboard's text variation and is not a normal chat input.
             constexpr Sint64 kTypeClassText = 0x00000001;
             constexpr Sint64 kTypeTextFlagMultiLine = 0x00020000;
             constexpr Sint64 kTypeTextFlagNoSuggestions = 0x00080000;
@@ -371,11 +362,6 @@ Rml::TouchId g_next_rml_touch_id{1};
 
 // -----------------------------------------------------------------------------
 // Action registry
-//
-// Unregister operations share a dispatch barrier: an external unregister waits
-// for an active dispatch to finish, then invalidates cached snapshots. A callback
-// may unregister itself, but its module/user_data must remain alive until that
-// callback has returned; never unload a module from inside its own callback.
 // -----------------------------------------------------------------------------
 
 using ActionRegistry = std::unordered_map<std::string, UltronActionCallback>;
@@ -490,7 +476,6 @@ bool RegisterSDLEventHandlerInternal(
 
     registry.push_back({name, event_type, callback, user_data, priority});
 
-    // Higher priority first; stable_sort preserves registration order for ties.
     std::stable_sort(
         registry.begin(), registry.end(),
         [](const SDLEventHandler& left, const SDLEventHandler& right)
@@ -509,7 +494,6 @@ bool DispatchRegisteredSDLEventList(
 {
     for (const SDLEventHandler& handler : handlers)
     {
-        // Stop using a stale snapshot if a callback unregisters/registers handlers.
         if (g_sdl_registry_version.load(std::memory_order_acquire) !=
             snapshot_version)
         {
@@ -550,8 +534,6 @@ bool DispatchRegisteredSDLEvent(const SDL_Event& event)
 {
     std::lock_guard dispatch_lock(GetCallbackDispatchMutex());
 
-    // Dispatch is called from the main/UI thread. Registry mutations may happen
-    // on other threads and invalidate this snapshot through the version counter.
     static SDLEventRegistry cached_handlers;
     static uint64_t cached_version = 0;
     static bool dispatching = false;
@@ -580,7 +562,6 @@ bool DispatchRegisteredSDLEvent(const SDL_Event& event)
             cached_handlers, event, cached_version);
     }
 
-    // Nested dispatch uses a fresh local snapshot to avoid mutating the active one.
     SDLEventRegistry local_handlers;
     uint64_t local_version = 0;
     {
@@ -640,7 +621,6 @@ private:
     std::string event_name_;
 };
 
-// Listener objects must outlive the RmlUi context they are attached to.
 std::vector<std::unique_ptr<RmlEventBridgeListener>> g_rml_event_listeners;
 
 bool IsUIThread();
@@ -694,8 +674,6 @@ bool RegisterRmlEventHandlerInternal(
         g_rml_registry_version.fetch_add(1, std::memory_order_release);
     }
 
-    // Static registration is supported before RmlUi initialization. Runtime
-    // registration after initialization must be performed on the UI thread.
     if (g_rml_context_ready.load(std::memory_order_acquire))
     {
         if (!RequireUIThread("Ultron_RegisterRmlEventHandler") ||
@@ -765,7 +743,6 @@ bool DispatchRegisteredRmlEvent(Rml::Event& event)
 {
     std::lock_guard dispatch_lock(GetCallbackDispatchMutex());
 
-    // RmlUi dispatch is UI-thread-only. Registry writers use the mutex/version.
     static RmlEventRegistry cached_handlers;
     static uint64_t cached_version = 0;
     static bool dispatching = false;
@@ -885,11 +862,6 @@ void DispatchFrameCallbacks(float delta_seconds, Uint64 now_ms)
 
 // -----------------------------------------------------------------------------
 // UI task queue
-//
-// Ownership contract:
-// - true: queue owns user_data until callback and cleanup have both completed.
-// - false: caller retains ownership; cleanup is not invoked.
-// - cleanup is invoked on the UI thread, including for tasks discarded at exit.
 // -----------------------------------------------------------------------------
 
 struct PendingUITask
@@ -1177,8 +1149,21 @@ void RmlEventBridgeListener::ProcessEvent(Rml::Event& event)
 }
 
 // -----------------------------------------------------------------------------
-// Path helpers
+// Path and string helpers
 // -----------------------------------------------------------------------------
+
+std::string NormalizeDocumentKey(std::string_view value)
+{
+    std::string out;
+    out.reserve(value.size());
+
+    for (const char ch : value)
+    {
+        out.push_back(static_cast<char>(
+            std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
 
 bool StartsWith(const std::string& value, const std::string& prefix)
 {
@@ -1364,7 +1349,7 @@ std::string GetDocumentNameFromPath(const std::string& load_path)
     if (EndsWithRml(path))
         path.resize(path.size() - 4);
 
-    return path;
+    return NormalizeDocumentKey(path);
 }
 
 struct DiscoveredDocument
@@ -1472,8 +1457,7 @@ size_t AutoLoadDocumentsFromUI(std::string& startup_document_name)
             candidate.name.c_str(), candidate.path.c_str());
     }
 
-    // Prefer "home" as the startup base screen whenever ui/home.rml exists,
-    // regardless of alphabetically earlier files (e.g. alert.rml, drawer.rml).
+    // Prefer "home" as the startup base screen whenever ui/home.rml exists.
     if (g_documents.find(kPreferredStartupDocument) != g_documents.end())
         startup_document_name = kPreferredStartupDocument;
 
@@ -1492,8 +1476,37 @@ Rml::ElementDocument* FindDocument(const char* document_name)
     if (document_name == nullptr || document_name[0] == '\0')
         return nullptr;
 
-    const auto found = g_documents.find(document_name);
+    const auto found = g_documents.find(NormalizeDocumentKey(document_name));
     return found != g_documents.end() ? found->second : nullptr;
+}
+
+std::string FindDocumentNameContainingElement(
+    const char* element_id,
+    bool skip_active_document)
+{
+    if (element_id == nullptr || element_id[0] == '\0')
+        return {};
+
+    for (auto it = g_overlay_stack.rbegin(); it != g_overlay_stack.rend(); ++it)
+    {
+        if (Rml::ElementDocument* doc = FindDocument(it->c_str()))
+        {
+            if (doc->GetElementById(element_id) != nullptr)
+                return *it;
+        }
+    }
+
+    for (const auto& entry : g_documents)
+    {
+        if (entry.second == nullptr)
+            continue;
+        if (skip_active_document && entry.second == g_active_document)
+            continue;
+        if (entry.second->GetElementById(element_id) != nullptr)
+            return entry.first;
+    }
+
+    return {};
 }
 
 void DismissActiveFocusAndKeyboard()
@@ -1537,8 +1550,8 @@ Rml::ElementDocument* EnsureDocumentLoaded(
         return nullptr;
     }
 
-    const std::string name(document_name);
-    const auto found = g_documents.find(name);
+    const std::string key = NormalizeDocumentKey(document_name);
+    const auto found = g_documents.find(key);
     if (found != g_documents.end())
         return found->second;
 
@@ -1562,8 +1575,23 @@ Rml::ElementDocument* EnsureDocumentLoaded(
     }
 
     document->Hide();
-    g_documents.emplace(name, document);
+    g_documents.emplace(key, document);
     return document;
+}
+
+void RefreshOverlayZOrder()
+{
+    // Explicit high z-index guarantees overlays always render above any
+    // explicit z-index elements inside the base screen (e.g. home.rml).
+    int z_index = 10000;
+    for (const std::string& overlay_name : g_overlay_stack)
+    {
+        if (Rml::ElementDocument* doc = FindDocument(overlay_name.c_str()))
+        {
+            doc->SetProperty("z-index", std::to_string(z_index++));
+            doc->PullToFront();
+        }
+    }
 }
 
 void HideAllOverlaysInternal()
@@ -1576,7 +1604,10 @@ void HideAllOverlaysInternal()
     for (auto it = g_overlay_stack.rbegin(); it != g_overlay_stack.rend(); ++it)
     {
         if (Rml::ElementDocument* doc = FindDocument(it->c_str()))
+        {
+            doc->RemoveProperty("z-index");
             doc->Hide();
+        }
     }
 
     g_overlay_stack.clear();
@@ -1602,24 +1633,24 @@ bool ShowOverlayInternal(const char* document_name, const char* rml_path)
         return false;
     }
 
-    const std::string name(document_name);
+    const std::string key = NormalizeDocumentKey(document_name);
     const bool already_top =
-        !g_overlay_stack.empty() && g_overlay_stack.back() == name;
+        !g_overlay_stack.empty() && g_overlay_stack.back() == key;
 
     if (!already_top)
     {
         DismissActiveFocusAndKeyboard();
-        std::erase(g_overlay_stack, name);
-        g_overlay_stack.push_back(name);
+        std::erase(g_overlay_stack, key);
+        g_overlay_stack.push_back(key);
     }
 
     overlay->Show();
-    overlay->PullToFront();
+    RefreshOverlayZOrder();
 
     SDL_LogInfo(
         SDL_LOG_CATEGORY_APPLICATION,
         "Ultron: overlay '%s' shown (active overlays: %zu).",
-        name.c_str(), g_overlay_stack.size());
+        key.c_str(), g_overlay_stack.size());
     return true;
 }
 
@@ -1628,23 +1659,23 @@ bool HideOverlayInternal(const char* document_name)
     if (!RequireUIThread("Ultron_HideOverlay") || g_overlay_stack.empty())
         return false;
 
-    std::string target_name;
+    std::string target_key;
     if (document_name == nullptr || document_name[0] == '\0')
     {
-        target_name = g_overlay_stack.back();
+        target_key = g_overlay_stack.back();
     }
     else
     {
-        target_name = document_name;
-        if (std::find(g_overlay_stack.begin(), g_overlay_stack.end(), target_name) ==
+        target_key = NormalizeDocumentKey(document_name);
+        if (std::find(g_overlay_stack.begin(), g_overlay_stack.end(), target_key) ==
             g_overlay_stack.end())
         {
             return false;
         }
     }
 
-    Rml::ElementDocument* overlay = FindDocument(target_name.c_str());
-    std::erase(g_overlay_stack, target_name);
+    Rml::ElementDocument* overlay = FindDocument(target_key.c_str());
+    std::erase(g_overlay_stack, target_key);
 
     CancelAllActiveTouches();
 #if defined(__ANDROID__)
@@ -1670,18 +1701,24 @@ bool HideOverlayInternal(const char* document_name)
     }
 
     if (overlay != nullptr)
+    {
+        overlay->RemoveProperty("z-index");
         overlay->Hide();
+    }
+
+    RefreshOverlayZOrder();
 
     SDL_LogInfo(
         SDL_LOG_CATEGORY_APPLICATION,
         "Ultron: overlay '%s' hidden (remaining overlays: %zu).",
-        target_name.c_str(), g_overlay_stack.size());
+        target_key.c_str(), g_overlay_stack.size());
     return true;
 }
 
 bool SwitchToLoadedDocument(const std::string& document_name, bool remember_current)
 {
-    const auto found = g_documents.find(document_name);
+    const std::string key = NormalizeDocumentKey(document_name);
+    const auto found = g_documents.find(key);
     if (found == g_documents.end() || found->second == nullptr)
     {
         SDL_LogWarn(
@@ -1690,14 +1727,13 @@ bool SwitchToLoadedDocument(const std::string& document_name, bool remember_curr
         return false;
     }
 
-    // Switching the base screen always dismisses open overlays cleanly.
     HideAllOverlaysInternal();
 
     Rml::ElementDocument* next_document = found->second;
     if (next_document == g_active_document)
     {
         next_document->Show();
-        g_active_document_name = document_name;
+        g_active_document_name = key;
         return true;
     }
 
@@ -1715,7 +1751,7 @@ bool SwitchToLoadedDocument(const std::string& document_name, bool remember_curr
 
     next_document->Show();
     g_active_document = next_document;
-    g_active_document_name = document_name;
+    g_active_document_name = key;
 
     SDL_LogInfo(
         SDL_LOG_CATEGORY_APPLICATION,
@@ -1745,7 +1781,6 @@ Rml::Element* FindActiveElement(const char* element_id)
     if (element_id == nullptr || element_id[0] == '\0')
         return nullptr;
 
-    // Search open overlays from top-most to bottom-most first.
     for (auto it = g_overlay_stack.rbegin(); it != g_overlay_stack.rend(); ++it)
     {
         if (Rml::ElementDocument* overlay = FindDocument(it->c_str()))
@@ -1755,7 +1790,6 @@ Rml::Element* FindActiveElement(const char* element_id)
         }
     }
 
-    // Fall back to the active base screen.
     if (g_active_document != nullptr)
         return g_active_document->GetElementById(element_id);
 
@@ -2192,10 +2226,6 @@ void HandleApplicationEvent(const SDL_Event& event)
             g_running.store(false, std::memory_order_release);
             break;
 
-        // This application uses a custom OpenGL ES renderer, not SDL_Renderer.
-        // Its GPU resources cannot be assumed valid after a device/context reset.
-        // Until a complete RmlUi + GL resource-rebuild path is implemented, fail
-        // closed instead of continuing to render with stale GPU handles.
         case SDL_EVENT_RENDER_DEVICE_RESET:
         case SDL_EVENT_RENDER_DEVICE_LOST:
             SDL_LogError(
@@ -2532,7 +2562,7 @@ extern "C" bool Ultron_IsActiveDocument(const char* document_name)
         return false;
     }
     return g_active_document != nullptr &&
-           g_active_document_name == document_name;
+           g_active_document_name == NormalizeDocumentKey(document_name);
 }
 
 extern "C" bool Ultron_ShowOverlay(
@@ -2562,10 +2592,11 @@ extern "C" bool Ultron_IsOverlayActive(const char* document_name)
     if (document_name == nullptr || document_name[0] == '\0')
         return !g_overlay_stack.empty();
 
+    const std::string key = NormalizeDocumentKey(document_name);
     return std::find(
                g_overlay_stack.begin(),
                g_overlay_stack.end(),
-               document_name) != g_overlay_stack.end();
+               key) != g_overlay_stack.end();
 }
 
 extern "C" bool Ultron_IsTopOverlay(const char* document_name)
@@ -2575,7 +2606,81 @@ extern "C" bool Ultron_IsTopOverlay(const char* document_name)
     {
         return false;
     }
-    return !g_overlay_stack.empty() && g_overlay_stack.back() == document_name;
+    return !g_overlay_stack.empty() &&
+           g_overlay_stack.back() == NormalizeDocumentKey(document_name);
+}
+
+extern "C" bool Ultron_ShowOverlayByElement(const char* element_id)
+{
+    if (!RequireUIThread("Ultron_ShowOverlayByElement") ||
+        element_id == nullptr || element_id[0] == '\0')
+    {
+        return false;
+    }
+
+    const std::string doc_name =
+        FindDocumentNameContainingElement(element_id, true);
+
+    if (doc_name.empty())
+        return false;
+
+    return ShowOverlayInternal(doc_name.c_str(), nullptr);
+}
+
+extern "C" bool Ultron_HideOverlayByElement(const char* element_id)
+{
+    if (!RequireUIThread("Ultron_HideOverlayByElement") ||
+        element_id == nullptr || element_id[0] == '\0')
+    {
+        return false;
+    }
+
+    for (auto it = g_overlay_stack.rbegin(); it != g_overlay_stack.rend(); ++it)
+    {
+        if (Rml::ElementDocument* doc = FindDocument(it->c_str()))
+        {
+            if (doc->GetElementById(element_id) != nullptr)
+            {
+                const std::string target = *it;
+                return HideOverlayInternal(target.c_str());
+            }
+        }
+    }
+
+    return false;
+}
+
+extern "C" bool Ultron_IsOverlayElementActive(const char* element_id)
+{
+    if (!RequireUIThread("Ultron_IsOverlayElementActive") ||
+        element_id == nullptr || element_id[0] == '\0')
+    {
+        return false;
+    }
+
+    for (auto it = g_overlay_stack.rbegin(); it != g_overlay_stack.rend(); ++it)
+    {
+        if (Rml::ElementDocument* doc = FindDocument(it->c_str()))
+        {
+            if (doc->GetElementById(element_id) != nullptr)
+                return true;
+        }
+    }
+
+    return false;
+}
+
+extern "C" bool Ultron_IsTopOverlayElement(const char* element_id)
+{
+    if (!RequireUIThread("Ultron_IsTopOverlayElement") ||
+        g_overlay_stack.empty() ||
+        element_id == nullptr || element_id[0] == '\0')
+    {
+        return false;
+    }
+
+    Rml::ElementDocument* top = FindDocument(g_overlay_stack.back().c_str());
+    return top != nullptr && top->GetElementById(element_id) != nullptr;
 }
 
 // -----------------------------------------------------------------------------
@@ -2688,7 +2793,6 @@ extern "C" bool Ultron_PostToUI(
     UITaskQueue& queue = GetUITaskQueue();
     std::lock_guard lock(queue.mutex);
 
-    // Re-check after locking to close the shutdown/post race.
     if (!g_accept_ui_tasks.load(std::memory_order_relaxed))
         return false;
 
@@ -2736,8 +2840,6 @@ int main(int argc, char** argv)
     g_sdl_initialized.store(true, std::memory_order_release);
 
 #if defined(__ANDROID__)
-    // SDL's Android guide requires lifecycle events to be handled in an event
-    // callback. This filter only touches atomics; UI work remains in main().
     SDL_SetEventFilter(AndroidLifecycleEventFilter, nullptr);
 #else
     SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI, "composition");
@@ -3067,8 +3169,6 @@ int main(int argc, char** argv)
                             if (!g_running.load(std::memory_order_acquire))
                                 break;
 
-                            // Android Back: dismiss IME, close top overlay,
-                            // navigate screen history, then minimize.
                             if (!event_consumed &&
                                 event.type == SDL_EVENT_KEY_DOWN &&
                                 event.key.key == SDLK_AC_BACK &&
@@ -3100,7 +3200,6 @@ int main(int argc, char** argv)
                                 continue;
                             }
 
-                            // Desktop F8 toggles the Visual Debugger on demand.
                             if (!event_consumed &&
                                 event.type == SDL_EVENT_KEY_DOWN &&
                                 event.key.key == SDLK_F8 &&
@@ -3183,8 +3282,6 @@ int main(int argc, char** argv)
                     StopAcceptingUITasks();
                     CancelAllActiveTouches();
 
-                    // End any active text-input session before destroying the
-                    // RmlUi context and its SystemInterface.
                     if (g_context != nullptr)
                     {
                         if (Rml::Element* focused = g_context->GetFocusElement())
@@ -3198,7 +3295,6 @@ int main(int argc, char** argv)
                     g_active_document = nullptr;
                     g_active_document_name.clear();
 
-                    // Listener instances must survive until the RmlUi context is gone.
                     g_rml_context_ready.store(false, std::memory_order_release);
                     g_context_root = nullptr;
                     g_context = nullptr;
