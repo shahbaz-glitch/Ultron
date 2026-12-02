@@ -65,6 +65,7 @@ enum class TouchTarget
 {
     None,
     InputScroll,
+    InputGuard,
     ChatArea,
     SendButton,
     WingHit
@@ -401,7 +402,7 @@ struct InputState
     bool insets_monitor_posted = false;
 
     // Isolated mobile touch state for #input-scroll, #chat-area,
-    // #send-button, and #wing-hit.
+    // #send-button, #wing-hit, and non-dismissing guard areas.
     TouchTarget touch_target = TouchTarget::None;
     bool touch_active = false;
     bool is_scrolling = false;
@@ -552,6 +553,35 @@ bool IsInsideInput(Rml::Element* element)
 {
     return IsInsideElement(element, kInputId) ||
            IsInsideElement(element, kScrollId);
+}
+
+
+bool HasDataActionAtPoint(
+    Rml::Element* root,
+    float x,
+    float y,
+    bool ancestor_has_action = false)
+{
+    if (!root || !root->IsVisible())
+        return false;
+
+    const bool has_action =
+        ancestor_has_action || root->HasAttribute("data-action");
+
+    const Rml::Vector2f point{x, y};
+
+    if (has_action && root->IsPointWithinElement(point))
+        return true;
+
+    const int child_count = root->GetNumChildren(false);
+
+    for (int i = 0; i < child_count; ++i)
+    {
+        if (HasDataActionAtPoint(root->GetChild(i), x, y, has_action))
+            return true;
+    }
+
+    return false;
 }
 
 
@@ -2976,6 +3006,9 @@ float ComputeFlingVelocity(
    - Captures #send-button and #wing-hit BEFORE RmlUi blurs
      #message-input so single-tap send ALWAYS fires immediately
      even while the Android soft keyboard is open.
+   - Absorbs stray taps on #input-bar's borders/dead space and
+     blank background while expanded so the keyboard/panel only
+     drops when sending via #send-button (or collapsing wing).
    - Isolates touch dragging from RmlUi's desktop mouse-drag
      selection, drives 1:1 finger scrolling + VSync momentum,
      detects double-tap on >8-line bubbles to expand/collapse,
@@ -3094,11 +3127,12 @@ bool HandleTouchScrollEvent(
         TouchTarget target = TouchTarget::None;
         float start_scroll_top = 0.0f;
 
+        const bool expanded = IsBarExpanded(state);
         const float send_pad = std::max(8.0f, control_height * 0.18f);
 
         // Priority 1: #send-button (when text is ready to send) so RmlUi
         // never blurs #message-input and drops the bar before FINGER_UP.
-        if (IsBarExpanded(state) &&
+        if (expanded &&
             HasVisibleText(state.input->GetValue()) &&
             is_point_inside(state.send_button, send_pad))
         {
@@ -3110,16 +3144,32 @@ bool HandleTouchScrollEvent(
         {
             target = TouchTarget::WingHit;
         }
-        else if (IsBarExpanded(state) &&
+        // Priority 3: #input-scroll handles textarea scroll & focus taps.
+        else if (expanded &&
                  is_point_inside(state.scroll, 0.0f))
         {
             target = TouchTarget::InputScroll;
             start_scroll_top = state.scroll->GetScrollTop();
         }
+        // Priority 4: any other touch on #input-bar (border, padding, empty
+        // send area) is absorbed so it never blurs #message-input.
+        else if (expanded &&
+                 is_point_inside(state.bar, 0.0f))
+        {
+            target = TouchTarget::InputGuard;
+        }
+        // Priority 5: #chat-area scrolling, long-press edit & bubble double-tap.
         else if (is_point_inside(state.chat, 0.0f))
         {
             target = TouchTarget::ChatArea;
             start_scroll_top = state.chat->GetScrollTop();
+        }
+        // Priority 6: dead zones around #input-bar's border (gaps/margins)
+        // stay guarded while expanded unless a real data-action element is hit.
+        else if (expanded &&
+                 !HasDataActionAtPoint(state.document, x, y))
+        {
+            target = TouchTarget::InputGuard;
         }
 
         if (target == TouchTarget::None)
@@ -3167,7 +3217,7 @@ bool HandleTouchScrollEvent(
         // Long-press to edit is enabled only while #input-bar is expanded
         // and the user isn't catching an active momentum scroll.
         if (target == TouchTarget::ChatArea &&
-            IsBarExpanded(state) &&
+            expanded &&
             !was_gliding)
         {
             if (Rml::Element* bubble = FindChatBubbleAtPoint(state, x, y))
@@ -3200,7 +3250,8 @@ bool HandleTouchScrollEvent(
     if (event->type == SDL_EVENT_FINGER_MOTION)
     {
         if (state.touch_target == TouchTarget::SendButton ||
-            state.touch_target == TouchTarget::WingHit)
+            state.touch_target == TouchTarget::WingHit ||
+            state.touch_target == TouchTarget::InputGuard)
         {
             return true;
         }
@@ -3275,6 +3326,12 @@ bool HandleTouchScrollEvent(
     if (event->type == SDL_EVENT_FINGER_UP)
     {
         const TouchTarget target = state.touch_target;
+
+        if (target == TouchTarget::InputGuard)
+        {
+            ResetTouchScroll(state);
+            return true;
+        }
 
         if (target == TouchTarget::SendButton)
         {
@@ -3368,18 +3425,57 @@ bool HandleTouchScrollEvent(
                 }
 
                 ResetLastBubbleTap(state);
+
+                // Do not forward stray chat taps to RmlUi unless an interactive
+                // data-action element is tapped, so keyboard/panel never drops.
+                if (HasDataActionAtPoint(state.chat, tap_x, tap_y))
+                {
+                    const int px = static_cast<int>(std::round(tap_x));
+                    const int py = static_cast<int>(std::round(tap_y));
+
+                    context->ProcessMouseMove(px, py, 0);
+                    context->ProcessMouseButtonDown(0, 0);
+                    context->ProcessMouseButtonUp(0, 0);
+                }
+
+                return true;
             }
-
-            // Forward clean taps only (never drags or momentum catches).
-            const int px = static_cast<int>(std::round(tap_x));
-            const int py = static_cast<int>(std::round(tap_y));
-
-            context->ProcessMouseMove(px, py, 0);
-            context->ProcessMouseButtonDown(0, 0);
-            context->ProcessMouseButtonUp(0, 0);
 
             if (target == TouchTarget::InputScroll)
             {
+                // Clamp tap coordinates strictly inside the visible intersection
+                // of #message-input and #input-scroll so edge taps never blur
+                // the textarea and drop the keyboard.
+                const Rml::Vector2f in_pos =
+                    state.input->GetAbsoluteOffset(Rml::BoxArea::Content);
+                const Rml::Vector2f in_size =
+                    state.input->GetBox().GetSize(Rml::BoxArea::Content);
+                const Rml::Vector2f sc_pos =
+                    state.scroll->GetAbsoluteOffset(Rml::BoxArea::Content);
+                const Rml::Vector2f sc_size =
+                    state.scroll->GetBox().GetSize(Rml::BoxArea::Content);
+
+                const float min_x = std::max(in_pos.x, sc_pos.x) + 1.0f;
+                const float max_x = std::min(in_pos.x + in_size.x, sc_pos.x + sc_size.x) - 1.0f;
+                const float min_y = std::max(in_pos.y, sc_pos.y) + 1.0f;
+                const float max_y = std::min(in_pos.y + in_size.y, sc_pos.y + sc_size.y) - 1.0f;
+
+                float clamped_x = tap_x;
+                float clamped_y = tap_y;
+
+                if (max_x > min_x)
+                    clamped_x = std::clamp(tap_x, min_x, max_x);
+
+                if (max_y > min_y)
+                    clamped_y = std::clamp(tap_y, min_y, max_y);
+
+                const int px = static_cast<int>(std::round(clamped_x));
+                const int py = static_cast<int>(std::round(clamped_y));
+
+                context->ProcessMouseMove(px, py, 0);
+                context->ProcessMouseButtonDown(0, 0);
+                context->ProcessMouseButtonUp(0, 0);
+
                 if (SDL_Window* window = SDL_GetKeyboardFocus();
                     window != nullptr &&
                     !SDL_ScreenKeyboardShown(window) &&
