@@ -1324,8 +1324,22 @@ size_t AutoLoadFontsFromFonts()
 }
 
 // -----------------------------------------------------------------------------
-// Document name and automatic RML loader (top-level *.rml files in ui/)
+// Document layer setup & automatic RML loader (top-level *.rml files in ui/)
 // -----------------------------------------------------------------------------
+
+void ConfigureDocumentBaseLayer(Rml::ElementDocument* document)
+{
+    if (document == nullptr)
+        return;
+
+    // Anchor every loaded document at (0, 0) outside normal vertical flow so
+    // multiple loaded/hidden/overlay documents never push each other off-screen
+    // and explicit z-index stacking always works reliably.
+    document->SetProperty("position", "absolute");
+    document->SetProperty("left", "0px");
+    document->SetProperty("top", "0px");
+    document->SetProperty("z-index", "0");
+}
 
 std::string GetDocumentNameFromPath(const std::string& load_path)
 {
@@ -1444,6 +1458,7 @@ size_t AutoLoadDocumentsFromUI(std::string& startup_document_name)
             continue;
         }
 
+        ConfigureDocumentBaseLayer(document);
         document->Hide();
         g_documents.emplace(candidate.name, document);
 
@@ -1574,6 +1589,7 @@ Rml::ElementDocument* EnsureDocumentLoaded(
         return nullptr;
     }
 
+    ConfigureDocumentBaseLayer(document);
     document->Hide();
     g_documents.emplace(key, document);
     return document;
@@ -1581,13 +1597,18 @@ Rml::ElementDocument* EnsureDocumentLoaded(
 
 void RefreshOverlayZOrder()
 {
-    // Explicit high z-index guarantees overlays always render above any
-    // explicit z-index elements inside the base screen (e.g. home.rml).
+    // Pin overlays at (0, 0) filling the viewport and stack them above the
+    // base screen's z-index: 0 stacking context.
     int z_index = 10000;
     for (const std::string& overlay_name : g_overlay_stack)
     {
         if (Rml::ElementDocument* doc = FindDocument(overlay_name.c_str()))
         {
+            doc->SetProperty("position", "absolute");
+            doc->SetProperty("left", "0px");
+            doc->SetProperty("top", "0px");
+            doc->SetProperty("width", "100%");
+            doc->SetProperty("height", "100%");
             doc->SetProperty("z-index", std::to_string(z_index++));
             doc->PullToFront();
         }
@@ -1605,7 +1626,9 @@ void HideAllOverlaysInternal()
     {
         if (Rml::ElementDocument* doc = FindDocument(it->c_str()))
         {
-            doc->RemoveProperty("z-index");
+            doc->RemoveProperty("width");
+            doc->RemoveProperty("height");
+            ConfigureDocumentBaseLayer(doc);
             doc->Hide();
         }
     }
@@ -1702,7 +1725,9 @@ bool HideOverlayInternal(const char* document_name)
 
     if (overlay != nullptr)
     {
-        overlay->RemoveProperty("z-index");
+        overlay->RemoveProperty("width");
+        overlay->RemoveProperty("height");
+        ConfigureDocumentBaseLayer(overlay);
         overlay->Hide();
     }
 
@@ -1732,6 +1757,7 @@ bool SwitchToLoadedDocument(const std::string& document_name, bool remember_curr
     Rml::ElementDocument* next_document = found->second;
     if (next_document == g_active_document)
     {
+        ConfigureDocumentBaseLayer(next_document);
         next_document->Show();
         g_active_document_name = key;
         return true;
@@ -1749,6 +1775,7 @@ bool SwitchToLoadedDocument(const std::string& document_name, bool remember_curr
         g_active_document->Hide();
     }
 
+    ConfigureDocumentBaseLayer(next_document);
     next_document->Show();
     g_active_document = next_document;
     g_active_document_name = key;
@@ -1855,6 +1882,7 @@ bool ShowBlackFallback()
         return false;
     }
 
+    ConfigureDocumentBaseLayer(fallback_document);
     fallback_document->Hide();
     g_documents.emplace(kFallbackDocumentName, fallback_document);
 
