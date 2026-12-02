@@ -49,6 +49,11 @@ constexpr float kImeEaseSnappiness = 22.0f;
 // Long-press to edit threshold (600–700ms range).
 constexpr Uint64 kLongPressDurationMs = 650;
 
+// Sent bubble auto-collapse (>8 lines) & double-tap toggle thresholds.
+constexpr int kBubbleCollapseLineLimit = 8;
+constexpr Uint64 kDoubleTapMaxIntervalMs = 340;
+constexpr float kDoubleTapMaxDistanceDp = 36.0f;
+
 // Gemini-style smooth scroll physics constants.
 constexpr size_t kVelocitySampleCapacity = 8;
 constexpr Uint64 kVelocityWindowMs = 100;
@@ -412,6 +417,12 @@ struct InputState
     std::array<TouchSample, kVelocitySampleCapacity> velocity_samples{};
     size_t velocity_sample_count = 0;
 
+    // Double-tap tracker for expanding/collapsing >8-line bubbles.
+    Rml::Element* last_tap_bubble = nullptr;
+    Uint64 last_tap_ms = 0;
+    float last_tap_x = 0.0f;
+    float last_tap_y = 0.0f;
+
     // Long-press detection state for chat bubbles (active only when expanded).
     bool long_press_pending = false;
     bool long_press_triggered = false;
@@ -467,6 +478,15 @@ void CancelPendingLongPress(InputState& state)
     state.long_press_pending = false;
     state.long_press_start_ms = 0;
     state.long_press_bubble = nullptr;
+}
+
+
+void ResetLastBubbleTap(InputState& state)
+{
+    state.last_tap_bubble = nullptr;
+    state.last_tap_ms = 0;
+    state.last_tap_x = 0.0f;
+    state.last_tap_y = 0.0f;
 }
 
 
@@ -578,6 +598,8 @@ void ConfigureChatArea(InputState& state);
 void SyncViewportAndChatLayout(InputState& state, bool from_ime_step = false);
 void EnsureInsetsMonitor(InputState& state);
 void StartSmoothScrollToBottom(InputState& state);
+void StartSmoothScrollToPosition(InputState& state, float goal_scroll);
+int CountWrappedLines(Rml::ElementText* text_element, float available_width, float cursor_width);
 void UpdateInput(InputState& state);
 void SendCurrentMessage(InputState& state);
 void ToggleBarExpanded(InputState& state);
@@ -632,7 +654,7 @@ bool BindElements(Rml::Element* source)
 
 
 /* ---------------------------------------------------------
-   INTERNAL TEXT ELEMENT
+   INTERNAL TEXT ELEMENT & BUBBLE CONTENT HELPERS
 --------------------------------------------------------- */
 
 Rml::ElementText* GetTextElement(
@@ -650,17 +672,38 @@ Rml::ElementText* GetTextElement(
 }
 
 
-Rml::String GetBubbleText(Rml::Element* bubble)
+Rml::Element* GetBubbleContentElement(Rml::Element* bubble)
 {
     if (!bubble)
-        return {};
+        return nullptr;
 
-    Rml::String result;
-    const int child_count = bubble->GetNumChildren(true);
+    const int child_count = bubble->GetNumChildren(false);
 
     for (int i = 0; i < child_count; ++i)
     {
         Rml::Element* child = bubble->GetChild(i);
+
+        if (child && child->IsClassSet("chat-message-content"))
+            return child;
+    }
+
+    return bubble;
+}
+
+
+Rml::String GetBubbleText(Rml::Element* bubble)
+{
+    Rml::Element* content = GetBubbleContentElement(bubble);
+
+    if (!content)
+        return {};
+
+    Rml::String result;
+    const int child_count = content->GetNumChildren(true);
+
+    for (int i = 0; i < child_count; ++i)
+    {
+        Rml::Element* child = content->GetChild(i);
 
         if (child && child->GetTagName() == "#text")
         {
@@ -669,6 +712,20 @@ Rml::String GetBubbleText(Rml::Element* bubble)
     }
 
     return result;
+}
+
+
+Rml::Element* FindChatBubbleAncestor(Rml::Element* element)
+{
+    while (element != nullptr)
+    {
+        if (element->IsClassSet("chat-message"))
+            return element;
+
+        element = element->GetParentNode();
+    }
+
+    return nullptr;
 }
 
 
@@ -1148,11 +1205,14 @@ void StepInsetsMonitorTask(void*)
 
 
 /* ---------------------------------------------------------
-   HORIZONTAL CHAT BUBBLE SIZING
+   HORIZONTAL CHAT BUBBLE SIZING & 8-LINE COLLAPSE
 
-   Measures the message's natural horizontal width AND accounts
-   for both padding + border frame so bubbles fit cleanly inside
-   #chat-area right up to the right edge with zero clipping.
+   - Measures the message's natural horizontal width AND accounts
+     for both padding + border frame so bubbles fit cleanly inside
+     #chat-area right up to the right edge with zero clipping.
+   - Any sent bubble exceeding 8 lines clips cleanly at 8 lines
+     inside its inner .chat-message-content box (zero padding bleed)
+     with no arrow; double-tap toggles full expand / 8-line collapse.
 --------------------------------------------------------- */
 
 float GetChatContentWidth(const InputState& state)
@@ -1199,9 +1259,10 @@ void LayoutChatBubble(
     if (!bubble || chat_content_width <= kGeometryEpsilon)
         return;
 
-    Rml::ElementText* text_el = GetTextElement(bubble);
+    Rml::Element* content_el = GetBubbleContentElement(bubble);
+    Rml::ElementText* text_el = GetTextElement(content_el);
 
-    if (!text_el)
+    if (!content_el || !text_el)
         return;
 
     const Rml::String& text = text_el->GetText();
@@ -1252,7 +1313,9 @@ void LayoutChatBubble(
     const float max_content_width =
         std::max(1.0f, max_outer_width - horizontal_frame);
 
-    const float line_height = std::max(bubble->GetLineHeight(), 1.0f);
+    const float line_height = std::max(
+        content_el->GetLineHeight(),
+        std::max(bubble->GetLineHeight(), 1.0f));
     const float min_content_width =
         std::min(max_content_width, line_height * 0.7f);
 
@@ -1273,6 +1336,152 @@ void LayoutChatBubble(
     bubble->SetProperty("max-width", Pixels(max_content_width));
     bubble->SetProperty("margin-left", Pixels(left_margin));
     bubble->SetProperty("margin-right", "0px");
+
+    // Temporarily clear clip height so the following UpdateDocument()
+    // resolves exact wrapped natural height for 8-line collapse checks.
+    content_el->RemoveProperty("height");
+    content_el->SetProperty("overflow", "visible");
+}
+
+
+bool ApplyBubbleCollapseVisual(Rml::Element* bubble)
+{
+    if (!bubble)
+        return false;
+
+    Rml::Element* content_el = GetBubbleContentElement(bubble);
+
+    if (!content_el)
+        return false;
+
+    const bool collapsible = bubble->IsClassSet("collapsible");
+    const bool expanded = bubble->IsClassSet("expanded-bubble");
+
+    if (collapsible && !expanded)
+    {
+        const float line_height = std::max(
+            content_el->GetLineHeight(),
+            bubble->GetLineHeight());
+
+        if (line_height > kGeometryEpsilon)
+        {
+            const float collapsed_height = std::ceil(
+                static_cast<float>(kBubbleCollapseLineLimit) * line_height);
+
+            content_el->SetProperty("overflow", "hidden");
+            content_el->SetProperty("height", Pixels(collapsed_height));
+            return true;
+        }
+    }
+
+    content_el->RemoveProperty("height");
+    content_el->SetProperty("overflow", "visible");
+    return false;
+}
+
+
+bool SyncBubbleCollapse(Rml::Element* bubble)
+{
+    if (!bubble)
+        return false;
+
+    Rml::Element* content_el = GetBubbleContentElement(bubble);
+    Rml::ElementText* text_el = GetTextElement(content_el);
+
+    if (!content_el || !text_el)
+        return false;
+
+    const float line_height = std::max(
+        content_el->GetLineHeight(),
+        bubble->GetLineHeight());
+
+    if (line_height <= kGeometryEpsilon)
+        return false;
+
+    const float natural_height = std::max(
+        content_el->GetBox().GetSize(Rml::BoxArea::Content).y,
+        content_el->GetScrollHeight());
+
+    const float content_width =
+        content_el->GetBox().GetSize(Rml::BoxArea::Content).x;
+
+    const int counted_lines =
+        content_width > kGeometryEpsilon
+        ? CountWrappedLines(text_el, content_width, 0.0f)
+        : 1;
+
+    const bool exceeds_limit =
+        (natural_height >
+         (static_cast<float>(kBubbleCollapseLineLimit) + 0.35f) * line_height) ||
+        (counted_lines > kBubbleCollapseLineLimit);
+
+    bubble->SetClass("collapsible", exceeds_limit);
+
+    if (!exceeds_limit)
+    {
+        bubble->SetClass("expanded-bubble", false);
+    }
+
+    return ApplyBubbleCollapseVisual(bubble);
+}
+
+
+void ToggleBubbleExpanded(
+    InputState& state,
+    Rml::Element* bubble)
+{
+    if (!state.document ||
+        !state.chat ||
+        !bubble ||
+        !bubble->IsClassSet("collapsible"))
+    {
+        return;
+    }
+
+    const bool expand = !bubble->IsClassSet("expanded-bubble");
+    bubble->SetClass("expanded-bubble", expand);
+    ApplyBubbleCollapseVisual(bubble);
+
+    state.document->UpdateDocument();
+    HideNativeScrollbars(state.chat);
+
+    const float max_scroll = GetMaxChatScroll(state);
+    const float current_scroll = state.chat->GetScrollTop();
+
+    if (current_scroll > max_scroll + kGeometryEpsilon)
+    {
+        StopScrollAnimation(state);
+        state.chat->SetScrollTop(max_scroll);
+        return;
+    }
+
+    if (expand && max_scroll > kGeometryEpsilon)
+    {
+        const float chat_top =
+            state.chat->GetAbsoluteOffset(Rml::BoxArea::Content).y;
+        const float chat_vis_height = state.chat->GetClientHeight();
+        const float chat_bottom = chat_top + chat_vis_height;
+
+        const float bubble_top =
+            bubble->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+        const float bubble_height =
+            bubble->GetBox().GetSize(Rml::BoxArea::Border).y;
+        const float bubble_bottom = bubble_top + bubble_height;
+
+        if (bubble_bottom > chat_bottom + kGeometryEpsilon)
+        {
+            const float overflow_below = bubble_bottom - chat_bottom;
+            const float room_above = std::max(0.0f, bubble_top - chat_top);
+            const float scroll_delta = std::min(overflow_below, room_above);
+
+            if (scroll_delta > kGeometryEpsilon)
+            {
+                StartSmoothScrollToPosition(
+                    state,
+                    current_scroll + scroll_delta);
+            }
+        }
+    }
 }
 
 
@@ -1300,6 +1509,30 @@ void RelayoutAllChatBubbles(InputState& state)
         }
     }
 
+    state.document->UpdateDocument();
+    HideNativeScrollbars(state.chat);
+
+    bool any_collapsed = false;
+
+    for (int i = 0; i < child_count; ++i)
+    {
+        Rml::Element* child = state.chat->GetChild(i);
+
+        if (child && child->IsClassSet("chat-message"))
+        {
+            if (SyncBubbleCollapse(child))
+            {
+                any_collapsed = true;
+            }
+        }
+    }
+
+    if (any_collapsed)
+    {
+        state.document->UpdateDocument();
+        HideNativeScrollbars(state.chat);
+    }
+
     state.last_chat_width = chat_width;
 }
 
@@ -1320,8 +1553,28 @@ Rml::Element* AppendChatBubble(
     bubble->SetClass("chat-message", true);
     bubble->SetProperty("word-break", "break-word");
 
-    if (Rml::ElementPtr text_node =
-            state.document->CreateTextNode(message))
+    Rml::ElementPtr content =
+        state.document->CreateElement("div");
+
+    if (content)
+    {
+        content->SetClass("chat-message-content", true);
+        content->SetProperty("display", "block");
+        content->SetProperty("width", "100%");
+        content->SetProperty("margin", "0px");
+        content->SetProperty("padding", "0px");
+        content->SetProperty("word-break", "break-word");
+
+        if (Rml::ElementPtr text_node =
+                state.document->CreateTextNode(message))
+        {
+            content->AppendChild(std::move(text_node));
+        }
+
+        bubble->AppendChild(std::move(content));
+    }
+    else if (Rml::ElementPtr text_node =
+                 state.document->CreateTextNode(message))
     {
         bubble->AppendChild(std::move(text_node));
     }
@@ -1714,6 +1967,36 @@ void StartSmoothScrollToBottom(InputState& state)
 }
 
 
+void StartSmoothScrollToPosition(
+    InputState& state,
+    float goal_scroll)
+{
+    if (!state.chat)
+        return;
+
+    const float max_scroll = GetMaxChatScroll(state);
+    const float clamped_goal = std::clamp(goal_scroll, 0.0f, max_scroll);
+    const float current_scroll = state.chat->GetScrollTop();
+
+    if (std::fabs(clamped_goal - current_scroll) <= kGeometryEpsilon)
+    {
+        StopScrollAnimation(state);
+        state.chat->SetScrollTop(clamped_goal);
+        return;
+    }
+
+    state.anim_mode = ScrollAnimMode::EaseToTarget;
+    state.anim_target = TouchTarget::ChatArea;
+    state.anim_goal_is_bottom = false;
+    state.anim_scroll_pos = current_scroll;
+    state.anim_goal_scroll = clamped_goal;
+    state.anim_velocity = 0.0f;
+    state.anim_last_ms = SDL_GetTicks();
+
+    ScheduleScrollAnimation(state);
+}
+
+
 void StepScrollAnimation(InputState& state)
 {
     state.anim_posted = false;
@@ -2041,6 +2324,7 @@ void CancelEdit(
     if (!state.edit_active)
         return;
 
+    ResetLastBubbleTap(state);
     state.edit_active = false;
 
     std::vector<Rml::String> backup =
@@ -2061,9 +2345,6 @@ void CancelEdit(
     HideNativeScrollbars(state.chat);
 
     RelayoutAllChatBubbles(state);
-
-    state.document->UpdateDocument();
-    HideNativeScrollbars(state.chat);
 
     if (restore_scroll)
     {
@@ -2089,6 +2370,8 @@ void BeginEditMessage(
     {
         return;
     }
+
+    ResetLastBubbleTap(state);
 
     // Restore any active edit session first so nothing is lost before
     // switching to a newly selected message.
@@ -2277,6 +2560,8 @@ void SendCurrentMessage(InputState& state)
     if (message.empty())
         return;
 
+    ResetLastBubbleTap(state);
+
     // Commit edit permanently before clearing input so SetValue("")
     // does not trigger CancelEdit.
     if (state.edit_active)
@@ -2307,11 +2592,18 @@ void SendCurrentMessage(InputState& state)
     else if (appended_bubble != nullptr)
     {
         LayoutChatBubble(appended_bubble, chat_width);
-    }
 
-    // Second layout pass locks in exact horizontal bubble heights & scrollHeight.
-    state.document->UpdateDocument();
-    HideNativeScrollbars(state.chat);
+        // Second pass locks in exact wrapped text height at target width.
+        state.document->UpdateDocument();
+        HideNativeScrollbars(state.chat);
+
+        // Clamp >8-line bubbles cleanly and re-sync scrollHeight if clamped.
+        if (SyncBubbleCollapse(appended_bubble))
+        {
+            state.document->UpdateDocument();
+            HideNativeScrollbars(state.chat);
+        }
+    }
 
     // Smoothly bring the newly sent message into view, then dismiss keyboard
     // so #input-bar and latest messages glide back down smoothly together.
@@ -2686,6 +2978,7 @@ float ComputeFlingVelocity(
      even while the Android soft keyboard is open.
    - Isolates touch dragging from RmlUi's desktop mouse-drag
      selection, drives 1:1 finger scrolling + VSync momentum,
+     detects double-tap on >8-line bubbles to expand/collapse,
      and detects 650ms long-press on bubbles when expanded.
 --------------------------------------------------------- */
 
@@ -2702,6 +2995,7 @@ bool HandleTouchScrollEvent(
     {
         state.app_in_background = true;
         StopScrollAnimation(state);
+        ResetLastBubbleTap(state);
         ResetTouchScroll(state);
         return false;
     }
@@ -2732,6 +3026,7 @@ bool HandleTouchScrollEvent(
             event->tfinger.touchID == state.touch_id &&
             event->tfinger.fingerID == state.finger_id)
         {
+            ResetLastBubbleTap(state);
             ResetTouchScroll(state);
             return true;
         }
@@ -2829,6 +3124,11 @@ bool HandleTouchScrollEvent(
 
         if (target == TouchTarget::None)
             return false;
+
+        if (target != TouchTarget::ChatArea)
+        {
+            ResetLastBubbleTap(state);
+        }
 
         const bool was_gliding =
             (target == TouchTarget::InputScroll ||
@@ -2931,6 +3231,7 @@ bool HandleTouchScrollEvent(
             {
                 state.touch_moved = true;
                 CancelPendingLongPress(state);
+                ResetLastBubbleTap(state);
             }
 
             if (max_scroll > kGeometryEpsilon &&
@@ -2938,6 +3239,7 @@ bool HandleTouchScrollEvent(
             {
                 state.is_scrolling = true;
                 CancelPendingLongPress(state);
+                ResetLastBubbleTap(state);
                 state.touch_start_y = y;
                 state.touch_start_scroll_top =
                     state.touch_target == TouchTarget::InputScroll
@@ -3008,6 +3310,7 @@ bool HandleTouchScrollEvent(
 
         if (state.long_press_triggered)
         {
+            ResetLastBubbleTap(state);
             ResetTouchScroll(state);
             return true;
         }
@@ -3025,10 +3328,48 @@ bool HandleTouchScrollEvent(
 
         if (was_scrolling)
         {
+            ResetLastBubbleTap(state);
             StartMomentumScroll(state, target, fling_velocity);
         }
         else if (!was_moved && !was_catching)
         {
+            if (target == TouchTarget::ChatArea)
+            {
+                Rml::Element* tapped_bubble =
+                    FindChatBubbleAtPoint(state, tap_x, tap_y);
+
+                if (tapped_bubble != nullptr &&
+                    tapped_bubble->IsClassSet("collapsible"))
+                {
+                    const float max_dist =
+                        kDoubleTapMaxDistanceDp * GetDpRatio(state);
+                    const float dx = tap_x - state.last_tap_x;
+                    const float dy = tap_y - state.last_tap_y;
+                    const bool is_double_tap =
+                        state.last_tap_bubble == tapped_bubble &&
+                        now >= state.last_tap_ms &&
+                        (now - state.last_tap_ms) <= kDoubleTapMaxIntervalMs &&
+                        (dx * dx + dy * dy) <= (max_dist * max_dist);
+
+                    if (is_double_tap)
+                    {
+                        ResetLastBubbleTap(state);
+                        ToggleBubbleExpanded(state, tapped_bubble);
+                    }
+                    else
+                    {
+                        state.last_tap_bubble = tapped_bubble;
+                        state.last_tap_ms = now;
+                        state.last_tap_x = tap_x;
+                        state.last_tap_y = tap_y;
+                    }
+
+                    return true;
+                }
+
+                ResetLastBubbleTap(state);
+            }
+
             // Forward clean taps only (never drags or momentum catches).
             const int px = static_cast<int>(std::round(tap_x));
             const int py = static_cast<int>(std::round(tap_y));
@@ -3054,6 +3395,10 @@ bool HandleTouchScrollEvent(
 
                 ClearTextSelection(state);
             }
+        }
+        else
+        {
+            ResetLastBubbleTap(state);
         }
 
         return true;
@@ -3090,13 +3435,30 @@ bool HandleRmlEvent(
         return false;
     }
 
-    /* BLOCK DOUBLE-TAP WORD SELECTION INSIDE INPUT & CHAT */
+    /* DOUBLE-TAP ON COLLAPSIBLE BUBBLE (desktop fallback) + BLOCK SELECTION */
 
-    if (type == "dblclick" &&
-        (IsInsideInput(target) || IsInsideElement(target, kChatId)))
+    if (type == "dblclick")
     {
-        ClearTextSelection(State());
-        return true;
+        if (IsInsideElement(target, kChatId))
+        {
+            if (Rml::Element* bubble = FindChatBubbleAncestor(target);
+                bubble != nullptr && bubble->IsClassSet("collapsible"))
+            {
+                if (BindElements(target))
+                {
+                    ToggleBubbleExpanded(State(), bubble);
+                }
+            }
+
+            ClearTextSelection(State());
+            return true;
+        }
+
+        if (IsInsideInput(target))
+        {
+            ClearTextSelection(State());
+            return true;
+        }
     }
 
     /* WING CLICK (desktop mouse fallback) */
