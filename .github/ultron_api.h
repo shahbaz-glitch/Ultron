@@ -83,13 +83,41 @@ extern "C"
     // Returns 0 on failure.
     Uint32 Ultron_RegisterCustomEventType();
 
+    // Full-screen navigation API (closes active overlays automatically).
     bool Ultron_ShowDocument(
         const char* document_name,
-        const char* rml_path);
+        const char* rml_path = nullptr);
 
     bool Ultron_GoBack();
 
     bool Ultron_IsDocumentLoaded(
+        const char* document_name);
+
+    bool Ultron_IsActiveDocument(
+        const char* document_name);
+
+    // Overlay layer API: shows a separate .rml document on top of the active
+    // base screen while automatically resetting touches/keyboard focus.
+    // Pass rml_path = nullptr if the .rml was already auto-loaded from ui/.
+    bool Ultron_ShowOverlay(
+        const char* document_name,
+        const char* rml_path = nullptr);
+
+    // Hides a specific overlay by name, or the top-most overlay if document_name
+    // is nullptr or empty.
+    bool Ultron_HideOverlay(
+        const char* document_name = nullptr);
+
+    // Hides all currently open overlays.
+    void Ultron_HideAllOverlays();
+
+    // If document_name is nullptr or empty, returns true if ANY overlay is open.
+    // Otherwise returns true if that specific overlay is currently open.
+    bool Ultron_IsOverlayActive(
+        const char* document_name = nullptr);
+
+    // Returns true if document_name is currently the top-most visible overlay.
+    bool Ultron_IsTopOverlay(
         const char* document_name);
 
     bool Ultron_SetElementClass(
