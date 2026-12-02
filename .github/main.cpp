@@ -46,6 +46,7 @@ namespace
 
 constexpr const char* kUiDirectory = "ui";
 constexpr const char* kFontsDirectory = "fonts";
+constexpr const char* kPreferredStartupDocument = "home";
 constexpr const char* kFallbackDocumentName = "__ultron_internal_black_fallback__";
 
 std::atomic_bool g_running{true};
@@ -55,6 +56,7 @@ std::atomic_bool g_sdl_initialized{false};
 std::atomic_bool g_rml_context_ready{false};
 std::atomic_bool g_low_memory_requested{false};
 
+SDL_Window* g_window = nullptr;
 Rml::Context* g_context = nullptr;
 Rml::Element* g_context_root = nullptr;
 Rml::ElementDocument* g_active_document = nullptr;
@@ -62,6 +64,7 @@ Rml::ElementDocument* g_active_document = nullptr;
 std::unordered_map<std::string, Rml::ElementDocument*> g_documents;
 std::string g_active_document_name;
 std::vector<std::string> g_document_history;
+std::vector<std::string> g_overlay_stack;
 std::thread::id g_ui_thread_id{};
 
 // Serializes callback execution against unregister operations. It is recursive
@@ -1370,9 +1373,9 @@ struct DiscoveredDocument
     std::string path;
 };
 
-size_t AutoLoadDocumentsFromUI(std::string& first_document_name)
+size_t AutoLoadDocumentsFromUI(std::string& startup_document_name)
 {
-    first_document_name.clear();
+    startup_document_name.clear();
 
     int file_count = 0;
     char** discovered_files = SDL_GlobDirectory(
@@ -1459,8 +1462,8 @@ size_t AutoLoadDocumentsFromUI(std::string& first_document_name)
         document->Hide();
         g_documents.emplace(candidate.name, document);
 
-        if (first_document_name.empty())
-            first_document_name = candidate.name;
+        if (startup_document_name.empty())
+            startup_document_name = candidate.name;
 
         ++loaded_count;
         SDL_LogInfo(
@@ -1469,6 +1472,11 @@ size_t AutoLoadDocumentsFromUI(std::string& first_document_name)
             candidate.name.c_str(), candidate.path.c_str());
     }
 
+    // Prefer "home" as the startup base screen whenever ui/home.rml exists,
+    // regardless of alphabetically earlier files (e.g. alert.rml, drawer.rml).
+    if (g_documents.find(kPreferredStartupDocument) != g_documents.end())
+        startup_document_name = kPreferredStartupDocument;
+
     SDL_LogInfo(
         SDL_LOG_CATEGORY_APPLICATION,
         "Ultron: automatic loader registered %zu screen(s).", loaded_count);
@@ -1476,7 +1484,7 @@ size_t AutoLoadDocumentsFromUI(std::string& first_document_name)
 }
 
 // -----------------------------------------------------------------------------
-// Multiple-document navigation
+// Multiple-screen and overlay navigation
 // -----------------------------------------------------------------------------
 
 Rml::ElementDocument* FindDocument(const char* document_name)
@@ -1486,6 +1494,189 @@ Rml::ElementDocument* FindDocument(const char* document_name)
 
     const auto found = g_documents.find(document_name);
     return found != g_documents.end() ? found->second : nullptr;
+}
+
+void DismissActiveFocusAndKeyboard()
+{
+    CancelAllActiveTouches();
+#if defined(__ANDROID__)
+    ResetPendingBackspaces();
+#endif
+    if (g_context != nullptr)
+    {
+        if (Rml::Element* focused = g_context->GetFocusElement())
+            focused->Blur();
+        g_context->ProcessMouseLeave();
+    }
+#if defined(__ANDROID__)
+    if (g_window != nullptr)
+    {
+        SDL_ClearComposition(g_window);
+        if (SDL_TextInputActive(g_window))
+        {
+            if (!SDL_StopTextInput(g_window))
+            {
+                SDL_LogWarn(
+                    SDL_LOG_CATEGORY_APPLICATION,
+                    "Ultron: SDL_StopTextInput failed during layer transition: %s",
+                    SDL_GetError());
+                SDL_ClearError();
+            }
+        }
+    }
+#endif
+}
+
+Rml::ElementDocument* EnsureDocumentLoaded(
+    const char* document_name,
+    const char* rml_path)
+{
+    if (g_context == nullptr ||
+        document_name == nullptr || document_name[0] == '\0')
+    {
+        return nullptr;
+    }
+
+    const std::string name(document_name);
+    const auto found = g_documents.find(name);
+    if (found != g_documents.end())
+        return found->second;
+
+    if (rml_path == nullptr || rml_path[0] == '\0')
+    {
+        SDL_LogWarn(
+            SDL_LOG_CATEGORY_APPLICATION,
+            "Ultron: document '%s' is not loaded and no RML path was supplied.",
+            document_name);
+        return nullptr;
+    }
+
+    Rml::ElementDocument* document = g_context->LoadDocument(rml_path);
+    if (document == nullptr)
+    {
+        SDL_LogWarn(
+            SDL_LOG_CATEGORY_APPLICATION,
+            "Ultron: failed to load document '%s' from '%s'.",
+            document_name, rml_path);
+        return nullptr;
+    }
+
+    document->Hide();
+    g_documents.emplace(name, document);
+    return document;
+}
+
+void HideAllOverlaysInternal()
+{
+    if (g_overlay_stack.empty())
+        return;
+
+    DismissActiveFocusAndKeyboard();
+
+    for (auto it = g_overlay_stack.rbegin(); it != g_overlay_stack.rend(); ++it)
+    {
+        if (Rml::ElementDocument* doc = FindDocument(it->c_str()))
+            doc->Hide();
+    }
+
+    g_overlay_stack.clear();
+}
+
+bool ShowOverlayInternal(const char* document_name, const char* rml_path)
+{
+    if (!RequireUIThread("Ultron_ShowOverlay") || g_context == nullptr)
+        return false;
+    if (document_name == nullptr || document_name[0] == '\0')
+        return false;
+
+    Rml::ElementDocument* overlay = EnsureDocumentLoaded(document_name, rml_path);
+    if (overlay == nullptr)
+        return false;
+
+    if (overlay == g_active_document)
+    {
+        SDL_LogWarn(
+            SDL_LOG_CATEGORY_APPLICATION,
+            "Ultron: '%s' is already the active base screen; cannot open as overlay.",
+            document_name);
+        return false;
+    }
+
+    const std::string name(document_name);
+    const bool already_top =
+        !g_overlay_stack.empty() && g_overlay_stack.back() == name;
+
+    if (!already_top)
+    {
+        DismissActiveFocusAndKeyboard();
+        std::erase(g_overlay_stack, name);
+        g_overlay_stack.push_back(name);
+    }
+
+    overlay->Show();
+    overlay->PullToFront();
+
+    SDL_LogInfo(
+        SDL_LOG_CATEGORY_APPLICATION,
+        "Ultron: overlay '%s' shown (active overlays: %zu).",
+        name.c_str(), g_overlay_stack.size());
+    return true;
+}
+
+bool HideOverlayInternal(const char* document_name)
+{
+    if (!RequireUIThread("Ultron_HideOverlay") || g_overlay_stack.empty())
+        return false;
+
+    std::string target_name;
+    if (document_name == nullptr || document_name[0] == '\0')
+    {
+        target_name = g_overlay_stack.back();
+    }
+    else
+    {
+        target_name = document_name;
+        if (std::find(g_overlay_stack.begin(), g_overlay_stack.end(), target_name) ==
+            g_overlay_stack.end())
+        {
+            return false;
+        }
+    }
+
+    Rml::ElementDocument* overlay = FindDocument(target_name.c_str());
+    std::erase(g_overlay_stack, target_name);
+
+    CancelAllActiveTouches();
+#if defined(__ANDROID__)
+    ResetPendingBackspaces();
+#endif
+
+    if (g_context != nullptr && overlay != nullptr)
+    {
+        if (Rml::Element* focused = g_context->GetFocusElement();
+            focused != nullptr && focused->GetOwnerDocument() == overlay)
+        {
+            focused->Blur();
+#if defined(__ANDROID__)
+            if (g_window != nullptr)
+            {
+                SDL_ClearComposition(g_window);
+                if (SDL_TextInputActive(g_window))
+                    SDL_StopTextInput(g_window);
+            }
+#endif
+        }
+        g_context->ProcessMouseLeave();
+    }
+
+    if (overlay != nullptr)
+        overlay->Hide();
+
+    SDL_LogInfo(
+        SDL_LOG_CATEGORY_APPLICATION,
+        "Ultron: overlay '%s' hidden (remaining overlays: %zu).",
+        target_name.c_str(), g_overlay_stack.size());
+    return true;
 }
 
 bool SwitchToLoadedDocument(const std::string& document_name, bool remember_current)
@@ -1498,6 +1689,9 @@ bool SwitchToLoadedDocument(const std::string& document_name, bool remember_curr
             "Ultron: document '%s' is not loaded.", document_name.c_str());
         return false;
     }
+
+    // Switching the base screen always dismisses open overlays cleanly.
+    HideAllOverlaysInternal();
 
     Rml::ElementDocument* next_document = found->second;
     if (next_document == g_active_document)
@@ -1515,15 +1709,7 @@ bool SwitchToLoadedDocument(const std::string& document_name, bool remember_curr
 
     if (g_active_document != nullptr)
     {
-        CancelAllActiveTouches();
-#if defined(__ANDROID__)
-        ResetPendingBackspaces();
-#endif
-        if (g_context != nullptr)
-        {
-            if (Rml::Element* focused = g_context->GetFocusElement())
-                focused->Blur();
-        }
+        DismissActiveFocusAndKeyboard();
         g_active_document->Hide();
     }
 
@@ -1548,43 +1734,32 @@ bool ShowDocumentInternal(
     if (document_name == nullptr || document_name[0] == '\0')
         return false;
 
-    const std::string name(document_name);
-    if (g_documents.find(name) == g_documents.end())
-    {
-        if (rml_path == nullptr || rml_path[0] == '\0')
-        {
-            SDL_LogWarn(
-                SDL_LOG_CATEGORY_APPLICATION,
-                "Ultron: screen '%s' is not loaded and no RML path was supplied.",
-                document_name);
-            return false;
-        }
+    if (EnsureDocumentLoaded(document_name, rml_path) == nullptr)
+        return false;
 
-        Rml::ElementDocument* document = g_context->LoadDocument(rml_path);
-        if (document == nullptr)
-        {
-            SDL_LogWarn(
-                SDL_LOG_CATEGORY_APPLICATION,
-                "Ultron: failed to load screen '%s' from '%s'.",
-                document_name, rml_path);
-            return false;
-        }
-
-        document->Hide();
-        g_documents.emplace(name, document);
-    }
-
-    return SwitchToLoadedDocument(name, remember_current);
+    return SwitchToLoadedDocument(std::string(document_name), remember_current);
 }
 
 Rml::Element* FindActiveElement(const char* element_id)
 {
-    if (g_active_document == nullptr ||
-        element_id == nullptr || element_id[0] == '\0')
-    {
+    if (element_id == nullptr || element_id[0] == '\0')
         return nullptr;
+
+    // Search open overlays from top-most to bottom-most first.
+    for (auto it = g_overlay_stack.rbegin(); it != g_overlay_stack.rend(); ++it)
+    {
+        if (Rml::ElementDocument* overlay = FindDocument(it->c_str()))
+        {
+            if (Rml::Element* found = overlay->GetElementById(element_id))
+                return found;
+        }
     }
-    return g_active_document->GetElementById(element_id);
+
+    // Fall back to the active base screen.
+    if (g_active_document != nullptr)
+        return g_active_document->GetElementById(element_id);
+
+    return nullptr;
 }
 
 Rml::String EscapeRmlText(std::string_view text)
@@ -2057,6 +2232,8 @@ int Fail(
     SDL_SetEventFilter(nullptr, nullptr);
 #endif
 
+    g_window = nullptr;
+
     if (gl_context != nullptr)
         SDL_GL_DestroyContext(gl_context);
     if (window != nullptr)
@@ -2311,7 +2488,7 @@ extern "C" Uint32 Ultron_RegisterCustomEventType()
 }
 
 // -----------------------------------------------------------------------------
-// Multiple-screen API
+// Multiple-screen and overlay API
 // -----------------------------------------------------------------------------
 
 extern "C" bool Ultron_ShowDocument(
@@ -2345,6 +2522,60 @@ extern "C" bool Ultron_IsDocumentLoaded(const char* document_name)
     if (!RequireUIThread("Ultron_IsDocumentLoaded"))
         return false;
     return FindDocument(document_name) != nullptr;
+}
+
+extern "C" bool Ultron_IsActiveDocument(const char* document_name)
+{
+    if (!RequireUIThread("Ultron_IsActiveDocument") ||
+        document_name == nullptr || document_name[0] == '\0')
+    {
+        return false;
+    }
+    return g_active_document != nullptr &&
+           g_active_document_name == document_name;
+}
+
+extern "C" bool Ultron_ShowOverlay(
+    const char* document_name,
+    const char* rml_path)
+{
+    return ShowOverlayInternal(document_name, rml_path);
+}
+
+extern "C" bool Ultron_HideOverlay(const char* document_name)
+{
+    return HideOverlayInternal(document_name);
+}
+
+extern "C" void Ultron_HideAllOverlays()
+{
+    if (!RequireUIThread("Ultron_HideAllOverlays"))
+        return;
+    HideAllOverlaysInternal();
+}
+
+extern "C" bool Ultron_IsOverlayActive(const char* document_name)
+{
+    if (!RequireUIThread("Ultron_IsOverlayActive"))
+        return false;
+
+    if (document_name == nullptr || document_name[0] == '\0')
+        return !g_overlay_stack.empty();
+
+    return std::find(
+               g_overlay_stack.begin(),
+               g_overlay_stack.end(),
+               document_name) != g_overlay_stack.end();
+}
+
+extern "C" bool Ultron_IsTopOverlay(const char* document_name)
+{
+    if (!RequireUIThread("Ultron_IsTopOverlay") ||
+        document_name == nullptr || document_name[0] == '\0')
+    {
+        return false;
+    }
+    return !g_overlay_stack.empty() && g_overlay_stack.back() == document_name;
 }
 
 // -----------------------------------------------------------------------------
@@ -2485,6 +2716,8 @@ int main(int argc, char** argv)
     g_rml_context_ready.store(false, std::memory_order_relaxed);
     g_low_memory_requested.store(false, std::memory_order_relaxed);
 
+    g_window = nullptr;
+    g_overlay_stack.clear();
     g_active_touches.clear();
     g_next_rml_touch_id = 1;
     g_startup_issues.clear();
@@ -2577,6 +2810,8 @@ int main(int argc, char** argv)
             nullptr, nullptr, 3,
             "Unable to create an SDL window and OpenGL ES context, even without MSAA");
     }
+
+    g_window = window;
 
     if (!SDL_GL_SetSwapInterval(1))
     {
@@ -2723,6 +2958,7 @@ int main(int argc, char** argv)
                     StopAcceptingUITasks();
                     CancelAllActiveTouches();
 
+                    g_overlay_stack.clear();
                     g_documents.clear();
                     g_document_history.clear();
                     g_active_document = nullptr;
@@ -2831,7 +3067,8 @@ int main(int argc, char** argv)
                             if (!g_running.load(std::memory_order_acquire))
                                 break;
 
-                            // Android Back: dismiss IME, navigate back, then minimize.
+                            // Android Back: dismiss IME, close top overlay,
+                            // navigate screen history, then minimize.
                             if (!event_consumed &&
                                 event.type == SDL_EVENT_KEY_DOWN &&
                                 event.key.key == SDLK_AC_BACK &&
@@ -2852,6 +3089,9 @@ int main(int argc, char** argv)
                                     back_handled = true;
                                 }
 #endif
+                                if (!back_handled && !g_overlay_stack.empty())
+                                    back_handled = Ultron_HideOverlay(nullptr);
+
                                 if (!back_handled && Ultron_GoBack())
                                     back_handled = true;
 
@@ -2952,6 +3192,7 @@ int main(int argc, char** argv)
                         g_context->ProcessMouseLeave();
                     }
 
+                    g_overlay_stack.clear();
                     g_documents.clear();
                     g_document_history.clear();
                     g_active_document = nullptr;
@@ -2973,6 +3214,8 @@ int main(int argc, char** argv)
 #if defined(__ANDROID__)
     SDL_SetEventFilter(nullptr, nullptr);
 #endif
+
+    g_window = nullptr;
 
     RmlGL3::Shutdown();
     SDL_GL_DestroyContext(gl_context);
