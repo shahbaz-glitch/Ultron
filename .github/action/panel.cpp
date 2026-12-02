@@ -1,10 +1,12 @@
-// slide_panel_swipe.cpp
-// Standalone C++20 module: finger-only swipe control for #slide-panel.
-// Uses ultron_api.h without modifying main.cpp.
+// panel.cpp
+// Standalone C++20 overlay module: finger swipe, backdrop tap, and Back-button
+// control for #slide-panel in any auto-loaded .rml file.
 
 #include "ultron_api.h"
 
 #include <SDL3/SDL.h>
+#include <RmlUi/Core/Element.h>
+#include <RmlUi/Core/Event.h>
 
 #include <algorithm>
 #include <cmath>
@@ -24,11 +26,22 @@ constexpr float kQuickFlickDistanceX = 0.05f;    // 5% screen width for fast fli
 constexpr Uint64 kQuickFlickMaxMs = 260;         // fast flick time window
 constexpr float kHorizontalDominance = 1.4f;     // |dx| must be >= 1.4 * |dy|
 constexpr float kVerticalCancelY = 0.06f;        // cancel if user is scrolling vertically
+constexpr float kBackdropTapMaxMove = 0.03f;     // max finger drift for backdrop tap-to-close
+constexpr float kPanelRightEdgeNorm = 0.785f;    // left(3.9%) + width(74.6%)
 constexpr Uint64 kClickSuppressMs = 120;         // block accidental click right after swipe
+constexpr Uint64 kCloseFallbackMs = 780;         // matches 0.72s CSS transition + safety margin
 
 // Keep 1.0f to allow right-swipe anywhere on screen.
 // Change to e.g. 0.18f if you only want left-edge swipe to open the panel.
 constexpr float kOpenMaxStartX = 1.0f;
+
+enum class PanelPhase
+{
+    Hidden,
+    OpeningWaitFrame,
+    Open,
+    Closing
+};
 
 struct FingerKey
 {
@@ -40,6 +53,11 @@ struct FingerKey
 
 struct SwipeState
 {
+    PanelPhase phase = PanelPhase::Hidden;
+    bool using_overlay = false;
+    int open_wait_frames = 0;
+    Uint64 close_start_ms = 0;
+
     std::vector<FingerKey> active_fingers;
     FingerKey tracked_finger{};
     bool tracking = false;
@@ -68,17 +86,109 @@ struct SwipeState
 
 SwipeState g_state;
 
-void TriggerSwipe(bool open_panel)
+void SyncExternalHide()
 {
-    // open_panel == true  -> remove "closed" (panel bahar)
-    // open_panel == false -> add "closed"    (panel ander)
-    const bool applied = Ultron_SetElementClass(
-        kPanelElementId,
-        kClosedClass,
-        !open_panel);
+    if (g_state.using_overlay &&
+        g_state.phase != PanelPhase::Hidden &&
+        !Ultron_IsOverlayElementActive(kPanelElementId))
+    {
+        g_state.phase = PanelPhase::Hidden;
+        g_state.using_overlay = false;
+        g_state.open_wait_frames = 0;
+        g_state.close_start_ms = 0;
+    }
+}
 
-    if (applied)
+void FinishClose()
+{
+    const bool was_overlay = g_state.using_overlay;
+    g_state.phase = PanelPhase::Hidden;
+    g_state.using_overlay = false;
+    g_state.open_wait_frames = 0;
+    g_state.close_start_ms = 0;
+
+    if (was_overlay)
+        Ultron_HideOverlayByElement(kPanelElementId);
+}
+
+bool RequestOpen()
+{
+    SyncExternalHide();
+
+    // Re-open smoothly if user swiped right while the panel was still closing.
+    if (g_state.phase == PanelPhase::Closing)
+    {
+        if (Ultron_SetElementClass(kPanelElementId, kClosedClass, false))
+        {
+            g_state.phase = PanelPhase::Open;
+            g_state.close_start_ms = 0;
+            g_state.suppress_click_until_ms = SDL_GetTicks() + kClickSuppressMs;
+            return true;
+        }
+        return false;
+    }
+
+    if (g_state.phase != PanelPhase::Hidden)
+        return false;
+
+    // Do not open if another overlay is already active.
+    if (Ultron_IsOverlayActive(nullptr))
+        return false;
+
+    // Primary mode: #slide-panel lives in its own .rml file (opened as overlay).
+    if (Ultron_ShowOverlayByElement(kPanelElementId))
+    {
+        Ultron_SetElementClass(kPanelElementId, kClosedClass, true);
+        g_state.using_overlay = true;
+        g_state.phase = PanelPhase::OpeningWaitFrame;
+        g_state.open_wait_frames = 1;
+        g_state.close_start_ms = 0;
         g_state.suppress_click_until_ms = SDL_GetTicks() + kClickSuppressMs;
+        return true;
+    }
+
+    // Fallback mode: #slide-panel is already inside the active base document.
+    if (Ultron_SetElementClass(kPanelElementId, kClosedClass, false))
+    {
+        g_state.using_overlay = false;
+        g_state.phase = PanelPhase::Open;
+        g_state.close_start_ms = 0;
+        g_state.suppress_click_until_ms = SDL_GetTicks() + kClickSuppressMs;
+        return true;
+    }
+
+    return false;
+}
+
+bool RequestClose()
+{
+    SyncExternalHide();
+
+    if (g_state.using_overlay && !Ultron_IsTopOverlayElement(kPanelElementId))
+        return false;
+
+    if (g_state.phase == PanelPhase::OpeningWaitFrame)
+    {
+        FinishClose();
+        return true;
+    }
+
+    if (g_state.phase != PanelPhase::Open)
+    {
+        if (!g_state.using_overlay &&
+            Ultron_SetElementClass(kPanelElementId, kClosedClass, true))
+        {
+            g_state.suppress_click_until_ms = SDL_GetTicks() + kClickSuppressMs;
+            return true;
+        }
+        return false;
+    }
+
+    Ultron_SetElementClass(kPanelElementId, kClosedClass, true);
+    g_state.phase = PanelPhase::Closing;
+    g_state.close_start_ms = SDL_GetTicks();
+    g_state.suppress_click_until_ms = g_state.close_start_ms + kClickSuppressMs;
+    return true;
 }
 
 bool TryEvaluateSwipe(float current_x, float current_y, bool is_release)
@@ -88,7 +198,6 @@ bool TryEvaluateSwipe(float current_x, float current_y, bool is_release)
     const float abs_dx = std::abs(dx);
     const float abs_dy = std::abs(dy);
 
-    // If user clearly started a vertical scroll, drop horizontal swipe tracking.
     if (!is_release &&
         abs_dy >= kVerticalCancelY &&
         abs_dy > abs_dx * kHorizontalDominance)
@@ -97,7 +206,6 @@ bool TryEvaluateSwipe(float current_x, float current_y, bool is_release)
         return false;
     }
 
-    // Must be clearly horizontal, not diagonal/vertical.
     if (abs_dx < abs_dy * kHorizontalDominance)
         return false;
 
@@ -118,18 +226,34 @@ bool TryEvaluateSwipe(float current_x, float current_y, bool is_release)
 
     const bool swipe_right = (dx > 0.0f);
 
-    if (swipe_right && g_state.start_x > kOpenMaxStartX)
-        return false;
+    if (swipe_right)
+    {
+        if (g_state.start_x > kOpenMaxStartX)
+            return false;
 
-    g_state.triggered = true;
-    TriggerSwipe(swipe_right);
-    return true;
+        if (RequestOpen())
+        {
+            g_state.triggered = true;
+            return true;
+        }
+        return false;
+    }
+
+    if (RequestClose())
+    {
+        g_state.triggered = true;
+        return true;
+    }
+
+    return false;
 }
 
-bool OnFingerEvent(const SDL_Event* event, void*)
+bool OnSDLEvent(const SDL_Event* event, void*)
 {
     if (event == nullptr)
         return false;
+
+    SyncExternalHide();
 
     switch (event->type)
     {
@@ -138,6 +262,23 @@ bool OnFingerEvent(const SDL_Event* event, void*)
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             g_state.ResetAll();
             return false;
+
+        case SDL_EVENT_KEY_DOWN:
+        {
+            if (event->key.key == SDLK_AC_BACK &&
+                !event->key.repeat &&
+                g_state.phase != PanelPhase::Hidden &&
+                (!g_state.using_overlay || Ultron_IsTopOverlayElement(kPanelElementId)))
+            {
+                if (g_state.phase == PanelPhase::Open ||
+                    g_state.phase == PanelPhase::OpeningWaitFrame)
+                {
+                    RequestClose();
+                }
+                return true;
+            }
+            return false;
+        }
 
         case SDL_EVENT_FINGER_DOWN:
         {
@@ -150,7 +291,6 @@ bool OnFingerEvent(const SDL_Event* event, void*)
                 g_state.active_fingers.push_back(key);
             }
 
-            // Ignore multi-touch gestures (pinch, two-finger touch, etc.)
             if (g_state.active_fingers.size() > 1)
             {
                 g_state.multi_touch_blocked = true;
@@ -168,7 +308,6 @@ bool OnFingerEvent(const SDL_Event* event, void*)
                 g_state.start_ms = SDL_GetTicks();
             }
 
-            // Return false so main.cpp keeps g_active_touches in sync.
             return false;
         }
 
@@ -178,8 +317,11 @@ bool OnFingerEvent(const SDL_Event* event, void*)
                 return false;
 
             const FingerKey key{event->tfinger.touchID, event->tfinger.fingerID};
-            if (key == g_state.tracked_finger)
-                TryEvaluateSwipe(event->tfinger.x, event->tfinger.y, false);
+            if (key == g_state.tracked_finger &&
+                TryEvaluateSwipe(event->tfinger.x, event->tfinger.y, false))
+            {
+                return true;
+            }
 
             return false;
         }
@@ -187,11 +329,27 @@ bool OnFingerEvent(const SDL_Event* event, void*)
         case SDL_EVENT_FINGER_UP:
         {
             const FingerKey key{event->tfinger.touchID, event->tfinger.fingerID};
+            bool handled = false;
 
             if (g_state.tracking && !g_state.triggered &&
                 !g_state.multi_touch_blocked && key == g_state.tracked_finger)
             {
-                TryEvaluateSwipe(event->tfinger.x, event->tfinger.y, true);
+                handled = TryEvaluateSwipe(event->tfinger.x, event->tfinger.y, true);
+
+                if (!handled &&
+                    g_state.phase == PanelPhase::Open &&
+                    (!g_state.using_overlay || Ultron_IsTopOverlayElement(kPanelElementId)))
+                {
+                    const float dx = std::abs(event->tfinger.x - g_state.start_x);
+                    const float dy = std::abs(event->tfinger.y - g_state.start_y);
+                    if (dx <= kBackdropTapMaxMove &&
+                        dy <= kBackdropTapMaxMove &&
+                        g_state.start_x > kPanelRightEdgeNorm &&
+                        event->tfinger.x > kPanelRightEdgeNorm)
+                    {
+                        handled = RequestClose();
+                    }
+                }
             }
 
             std::erase(g_state.active_fingers, key);
@@ -201,7 +359,7 @@ bool OnFingerEvent(const SDL_Event* event, void*)
             if (g_state.active_fingers.empty())
                 g_state.multi_touch_blocked = false;
 
-            return false;
+            return handled;
         }
 
         case SDL_EVENT_FINGER_CANCELED:
@@ -223,6 +381,31 @@ bool OnFingerEvent(const SDL_Event* event, void*)
     }
 }
 
+void OnFrame(float, Uint64 now_ms, void*)
+{
+    SyncExternalHide();
+
+    if (g_state.phase == PanelPhase::OpeningWaitFrame)
+    {
+        if (g_state.open_wait_frames > 0)
+        {
+            --g_state.open_wait_frames;
+            return;
+        }
+
+        Ultron_SetElementClass(kPanelElementId, kClosedClass, false);
+        g_state.phase = PanelPhase::Open;
+        return;
+    }
+
+    if (g_state.phase == PanelPhase::Closing &&
+        now_ms >= g_state.close_start_ms &&
+        (now_ms - g_state.close_start_ms) >= kCloseFallbackMs)
+    {
+        FinishClose();
+    }
+}
+
 bool OnRmlClick(Rml::Event*, void*)
 {
     if (g_state.suppress_click_until_ms == 0)
@@ -232,10 +415,22 @@ bool OnRmlClick(Rml::Event*, void*)
     if (now_ms <= g_state.suppress_click_until_ms)
     {
         g_state.suppress_click_until_ms = 0;
-        return true; // Stop stray click right after a swipe
+        return true;
     }
 
     g_state.suppress_click_until_ms = 0;
+    return false;
+}
+
+bool OnRmlTransitionEnd(Rml::Event* event, void*)
+{
+    if (event == nullptr || g_state.phase != PanelPhase::Closing)
+        return false;
+
+    Rml::Element* target = event->GetTargetElement();
+    if (target != nullptr && target->GetId() == kPanelElementId)
+        FinishClose();
+
     return false;
 }
 
@@ -246,26 +441,32 @@ struct SlidePanelSwipeRegistrar
         constexpr int kPriority = 100;
 
         Ultron_RegisterEventHandler(
-            kModuleName, SDL_EVENT_FINGER_DOWN, OnFingerEvent, nullptr, kPriority);
+            kModuleName, SDL_EVENT_FINGER_DOWN, OnSDLEvent, nullptr, kPriority);
         Ultron_RegisterEventHandler(
-            kModuleName, SDL_EVENT_FINGER_MOTION, OnFingerEvent, nullptr, kPriority);
+            kModuleName, SDL_EVENT_FINGER_MOTION, OnSDLEvent, nullptr, kPriority);
         Ultron_RegisterEventHandler(
-            kModuleName, SDL_EVENT_FINGER_UP, OnFingerEvent, nullptr, kPriority);
+            kModuleName, SDL_EVENT_FINGER_UP, OnSDLEvent, nullptr, kPriority);
         Ultron_RegisterEventHandler(
-            kModuleName, SDL_EVENT_FINGER_CANCELED, OnFingerEvent, nullptr, kPriority);
+            kModuleName, SDL_EVENT_FINGER_CANCELED, OnSDLEvent, nullptr, kPriority);
         Ultron_RegisterEventHandler(
-            kModuleName, SDL_EVENT_WILL_ENTER_BACKGROUND, OnFingerEvent, nullptr, kPriority);
+            kModuleName, SDL_EVENT_KEY_DOWN, OnSDLEvent, nullptr, kPriority);
         Ultron_RegisterEventHandler(
-            kModuleName, SDL_EVENT_DID_ENTER_BACKGROUND, OnFingerEvent, nullptr, kPriority);
+            kModuleName, SDL_EVENT_WILL_ENTER_BACKGROUND, OnSDLEvent, nullptr, kPriority);
         Ultron_RegisterEventHandler(
-            kModuleName, SDL_EVENT_WINDOW_FOCUS_LOST, OnFingerEvent, nullptr, kPriority);
+            kModuleName, SDL_EVENT_DID_ENTER_BACKGROUND, OnSDLEvent, nullptr, kPriority);
+        Ultron_RegisterEventHandler(
+            kModuleName, SDL_EVENT_WINDOW_FOCUS_LOST, OnSDLEvent, nullptr, kPriority);
 
         Ultron_RegisterRmlEventHandler(
             kModuleName, "click", OnRmlClick, nullptr, kPriority);
+        Ultron_RegisterRmlEventHandler(
+            kModuleName, "transitionend", OnRmlTransitionEnd, nullptr, kPriority);
+
+        Ultron_RegisterFrameCallback(
+            kModuleName, OnFrame, nullptr, kPriority);
     }
 };
 
-// Auto-registers before main() starts; no hook needed in main.cpp.
 const SlidePanelSwipeRegistrar g_slide_panel_swipe_registrar{};
 
 } // namespace
