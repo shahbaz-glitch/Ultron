@@ -133,10 +133,18 @@
     /* Subtle half-panel hairline separator */
     #history-divider {
       position: absolute;
+      display: block;
       left: 18dp;
       right: 20dp;
       top: 50%;
       height: 1dp;
+      box-sizing: border-box;
+      z-index: 10;
+
+      /* Visible fallback */
+      background-color: rgba(57, 141, 165, 0.35);
+
+      /* Cyan gradient separator */
       decorator: linear-gradient(
         to right,
         transparent 0%,
@@ -202,28 +210,45 @@
       color: #d8f1f8;
     }
 
-    /* Minimal futuristic chat status dot */
+    /* SVG-based perfectly circular chat indicator */
     .history-dot {
+      position: relative;
       display: block;
       width: 6dp;
       height: 6dp;
       min-width: 6dp;
-      border-radius: 3dp;
-      box-sizing: border-box;
-      border: 1dp rgba(57, 141, 165, 0.85);
-      background-color: transparent;
       margin-right: 13dp;
-      flex: 0 0 auto;
+      flex: 0 0 6dp;
+      overflow: visible;
     }
 
-    /* Active chat glowing dot */
-    .history-item.active .history-dot {
-      background-color: #a4f3ff;
-      border: 1dp #a4f3ff;
-      box-shadow:
-        rgba(141, 238, 255, 0.95) 0px 0px 3px,
-        rgba(50, 191, 224, 0.75) 0px 0px 7px,
-        rgba(8, 126, 168, 0.45) 0px 0px 11px;
+    /* Inactive hollow circular SVG */
+    .history-dot-ring {
+      position: absolute;
+      display: block;
+      left: 0dp;
+      top: 0dp;
+      width: 6dp;
+      height: 6dp;
+    }
+
+    /* Active circular SVG glow */
+    .history-dot-fill {
+      position: absolute;
+      display: none;
+      left: -9dp;
+      top: -9dp;
+      width: 24dp;
+      height: 24dp;
+    }
+
+    /* Active chat: switch to glowing SVG */
+    .history-item.active .history-dot-ring {
+      display: none;
+    }
+
+    .history-item.active .history-dot-fill {
+      display: block;
     }
 
     /* Symbol-only row actions container (moved into long-pressed row) */
@@ -273,6 +298,14 @@
       overflow: hidden;
       visibility: hidden;
     }
+
+    /* Hidden reusable SVG dot template for C++ history rows */
+    #history-dot-template {
+      position: absolute;
+      left: 0dp;
+      top: 0dp;
+    }
+
   </style>
 </head>
 
@@ -285,13 +318,22 @@
 
         <div id="rename-confirm" class="icon-btn spacer">
           <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-            <path d="M5 13 L10 18 L19 7" fill="none" stroke="#8deeff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M5 13 L10 18 L19 7"
+              fill="none"
+              stroke="#8deeff"
+              stroke-width="2.4"
+              stroke-linecap="round"
+              stroke-linejoin="round" />
           </svg>
         </div>
 
         <div id="rename-cancel" class="icon-btn danger spacer">
           <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-            <path d="M6 6 L18 18 M18 6 L6 18" fill="none" stroke="#ff8d9b" stroke-width="2.4" stroke-linecap="round" />
+            <path d="M6 6 L18 18 M18 6 L6 18"
+              fill="none"
+              stroke="#ff8d9b"
+              stroke-width="2.4"
+              stroke-linecap="round" />
           </svg>
         </div>
       </div>
@@ -304,21 +346,140 @@
 
       <div id="icon-vault">
 
+        <!-- Reusable circular history dot SVG template -->
+        <div id="history-dot-template" class="history-dot">
+
+          <!-- Inactive outlined circle -->
+          <svg
+            class="history-dot-ring"
+            width="6"
+            height="6"
+            viewBox="0 0 6 6"
+            xmlns="http://www.w3.org/2000/svg">
+
+            <circle
+              cx="3"
+              cy="3"
+              r="2.3"
+              fill="none"
+              stroke="#398da5"
+              stroke-width="0.9"
+            />
+          </svg>
+
+          <!-- Active filled dot with radial cyan glow -->
+          <svg
+            class="history-dot-fill"
+            width="24"
+            height="24"
+            viewBox="0 0 24 24"
+            xmlns="http://www.w3.org/2000/svg">
+
+            <defs>
+              <radialGradient
+                id="history-active-dot-glow"
+                cx="50%"
+                cy="50%"
+                r="50%">
+
+                <stop
+                  offset="0%"
+                  stop-color="#a4f3ff"
+                  stop-opacity="0.95"
+                />
+
+                <stop
+                  offset="22%"
+                  stop-color="#8deeff"
+                  stop-opacity="0.90"
+                />
+
+                <stop
+                  offset="52%"
+                  stop-color="#32bfe0"
+                  stop-opacity="0.48"
+                />
+
+                <stop
+                  offset="82%"
+                  stop-color="#087ea8"
+                  stop-opacity="0.14"
+                />
+
+                <stop
+                  offset="100%"
+                  stop-color="#087ea8"
+                  stop-opacity="0"
+                />
+
+              </radialGradient>
+            </defs>
+
+            <!-- Soft circular halo -->
+            <circle
+              cx="12"
+              cy="12"
+              r="12"
+              fill="url(#history-active-dot-glow)"
+            />
+
+            <!-- Actual bright circular center -->
+            <circle
+              cx="12"
+              cy="12"
+              r="2.5"
+              fill="#a4f3ff"
+            />
+
+          </svg>
+        </div>
+
         <div id="history-row-actions">
 
           <div id="action-rename" class="icon-btn">
             <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-              <path d="M4 20 L8.5 19 L19.2 8.3 C20.0 7.5 20.0 6.2 19.2 5.4 L18.6 4.8 C17.8 4.0 16.5 4.0 15.7 4.8 L5 15.5 Z" fill="none" stroke="#9eeeff" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" />
-              <path d="M13.8 6.7 L17.3 10.2" fill="none" stroke="#9eeeff" stroke-width="2.0" stroke-linecap="round" />
+              <path d="M4 20 L8.5 19 L19.2 8.3 C20.0 7.5 20.0 6.2 19.2 5.4 L18.6 4.8 C17.8 4.0 16.5 4.0 15.7 4.8 L5 15.5 Z"
+                fill="none"
+                stroke="#9eeeff"
+                stroke-width="2.0"
+                stroke-linecap="round"
+                stroke-linejoin="round" />
+
+              <path d="M13.8 6.7 L17.3 10.2"
+                fill="none"
+                stroke="#9eeeff"
+                stroke-width="2.0"
+                stroke-linecap="round" />
             </svg>
           </div>
 
           <div id="action-delete" class="icon-btn danger spacer">
             <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-              <path d="M4 7 H20" fill="none" stroke="#ff7e8d" stroke-width="2.0" stroke-linecap="round" />
-              <path d="M9 7 V5 C9 4.2 9.7 3.5 10.5 3.5 H13.5 C14.3 3.5 15 4.2 15 5 V7" fill="none" stroke="#ff7e8d" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" />
-              <path d="M6.5 7 L7.5 19.2 C7.6 20.2 8.4 21 9.4 21 H14.6 C15.6 21 16.4 20.2 16.5 19.2 L17.5 7" fill="none" stroke="#ff7e8d" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" />
-              <path d="M10.2 11.2 V16.8 M13.8 11.2 V16.8" fill="none" stroke="#ff7e8d" stroke-width="1.9" stroke-linecap="round" />
+              <path d="M4 7 H20"
+                fill="none"
+                stroke="#ff7e8d"
+                stroke-width="2.0"
+                stroke-linecap="round" />
+
+              <path d="M9 7 V5 C9 4.2 9.7 3.5 10.5 3.5 H13.5 C14.3 3.5 15 4.2 15 5 V7"
+                fill="none"
+                stroke="#ff7e8d"
+                stroke-width="2.0"
+                stroke-linecap="round"
+                stroke-linejoin="round" />
+
+              <path d="M6.5 7 L7.5 19.2 C7.6 20.2 8.4 21 9.4 21 H14.6 C15.6 21 16.4 20.2 16.5 19.2 L17.5 7"
+                fill="none"
+                stroke="#ff7e8d"
+                stroke-width="2.0"
+                stroke-linecap="round"
+                stroke-linejoin="round" />
+
+              <path d="M10.2 11.2 V16.8 M13.8 11.2 V16.8"
+                fill="none"
+                stroke="#ff7e8d"
+                stroke-width="1.9"
+                stroke-linecap="round" />
             </svg>
           </div>
 
