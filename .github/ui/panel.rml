@@ -38,7 +38,7 @@
       transform: translateX(-110%);
     }
 
-    /* Integrated blue-cyan edge */
+    /* Integrated soft neutral slate-cyan edge */
     #slide-edge {
       position: absolute;
       right: 0dp;
@@ -49,34 +49,32 @@
       decorator: linear-gradient(
         to bottom,
         transparent 0%,
-        #235c70 5%,
-        #398da5 19%,
-        #73d9ed 43%,
-        #a4f3ff 50%,
-        #73d9ed 57%,
-        #398da5 81%,
-        #235c70 95%,
+        #142a33 10%,
+        #224654 28%,
+        #38697a 44%,
+        #4a7f91 50%,
+        #38697a 56%,
+        #224654 72%,
+        #142a33 90%,
         transparent 100%
       ) border-box;
       box-shadow:
-        rgba(141, 238, 255, 0.95) 0px 0px 2px,
-        rgba(50, 191, 224, 0.85) 0px 0px 5px,
-        rgba(8, 126, 168, 0.60) 0px 0px 10px,
-        rgba(0, 107, 153, 0.27) 0px 0px 17px;
+        rgba(74, 127, 145, 70) 0px 0px 3dp,
+        rgba(34, 70, 84, 42) 0px 0px 7dp;
 
       /* Gradually fade upper and lower glow */
       mask-image: linear-gradient(
         to bottom,
         transparent 0%,
-        rgba(0, 0, 0, 0.25) 5%,
-        #000000 15%,
-        #000000 85%,
-        rgba(0, 0, 0, 0.25) 95%,
+        rgba(0, 0, 0, 64) 6%,
+        #000000 16%,
+        #000000 84%,
+        rgba(0, 0, 0, 64) 94%,
         transparent 100%
       );
     }
 
-    /* Thin inner cyan highlight */
+    /* Subtle muted inner highlight */
     #slide-edge-core {
       position: absolute;
       left: 0.5px;
@@ -85,13 +83,13 @@
       height: 100%;
       decorator: linear-gradient(
         to bottom,
-        transparent,
-        #d3faff 35%,
-        #efffff 50%,
-        #d3faff 65%,
-        transparent
+        transparent 0%,
+        #6f99a8 35%,
+        #8cb2bf 50%,
+        #6f99a8 65%,
+        transparent 100%
       );
-      opacity: 0.8;
+      opacity: 0.35;
     }
 
     /* Top-half floating rename bar (stays above Android keyboard) */
@@ -130,7 +128,7 @@
       line-height: 28dp;
     }
 
-    /* Long, razor-thin half-panel horizontal separator */
+    /* Long, razor-thin neutral half-panel horizontal separator */
     #history-divider {
       position: absolute;
       left: 3%;
@@ -140,13 +138,13 @@
       decorator: linear-gradient(
         to right,
         transparent 0%,
-        #163b4a 7%,
-        #2d6f85 22%,
-        #68cbe0 41%,
-        #e0fcff 50%,
-        #68cbe0 59%,
-        #2d6f85 78%,
-        #163b4a 93%,
+        #11242c 8%,
+        #1e3e4b 24%,
+        #325d6d 42%,
+        #4e7f91 50%,
+        #325d6d 58%,
+        #1e3e4b 76%,
+        #11242c 92%,
         transparent 100%
       ) border-box;
     }
