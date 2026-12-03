@@ -2,7 +2,7 @@
 // Standalone C++20 overlay module:
 // - Finger swipe, backdrop tap, and Back-button control for #slide-panel
 // - Half-panel persistent chat history (saved via SDL_GetPrefPath)
-// - Minimal dot indicators (.history-dot) with active chat auto-promoted to top
+// - Crisp SVG round status indicators (.history-dot) with active chat on top
 // - Smooth vertical momentum scroll inside #history-scroll
 // - Long-press symbol-only Rename (pencil) & Delete (dustbin) actions
 
@@ -60,6 +60,20 @@ constexpr const char* kRenameBarId = "rename-bar";
 constexpr const char* kRenameInputId = "rename-input";
 constexpr const char* kRenameConfirmId = "rename-confirm";
 constexpr const char* kRenameCancelId = "rename-cancel";
+
+// Inline SVG markup for perfectly circular status dots
+constexpr const char* kActiveDotSvg =
+    "<svg class=\"dot-svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" "
+    "xmlns=\"http://www.w3.org/2000/svg\">"
+    "<circle cx=\"12\" cy=\"12\" r=\"10\" fill=\"#a4f3ff\" />"
+    "</svg>";
+
+constexpr const char* kInactiveDotSvg =
+    "<svg class=\"dot-svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" "
+    "xmlns=\"http://www.w3.org/2000/svg\">"
+    "<circle cx=\"12\" cy=\"12\" r=\"8.5\" fill=\"none\" "
+    "stroke=\"#4e9cb3\" stroke-width=\"2.2\" />"
+    "</svg>";
 
 constexpr char kStorageMagic[4] = {'U', 'L', 'T', 'H'};
 constexpr uint32_t kStorageVersion = 1;
@@ -1096,15 +1110,18 @@ void RebuildHistoryList(bool reset_scroll_to_top)
         if (row == nullptr)
             continue;
 
+        const bool is_active = (session.id == g_state.active_session_id);
         row->SetClass("history-item", true);
-        if (session.id == g_state.active_session_id)
+        if (is_active)
             row->SetClass("active", true);
 
-        // Round status dot (glows bright cyan on .active row, hollow ring otherwise)
+        // Perfectly circular SVG status dot (solid glowing on active, hollow ring otherwise)
+        Rml::Element* dot_raw = nullptr;
         Rml::ElementPtr dot_div = g_state.panel_doc->CreateElement("div");
         if (dot_div != nullptr)
         {
             dot_div->SetClass("history-dot", true);
+            dot_raw = dot_div.get();
             row->AppendChild(std::move(dot_div));
         }
 
@@ -1125,6 +1142,12 @@ void RebuildHistoryList(bool reset_scroll_to_top)
 
         if (appended != nullptr)
         {
+            if (dot_raw != nullptr)
+            {
+                dot_raw->SetInnerRML(
+                    is_active ? kActiveDotSvg : kInactiveDotSvg);
+            }
+
             g_state.row_bindings.push_back(RowBinding{session.id, appended});
             if (session.id == keep_actions_id)
                 actions_target_row = appended;
