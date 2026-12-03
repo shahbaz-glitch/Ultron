@@ -20,10 +20,10 @@
 
     #slide-panel {
       position: absolute;
-      left: 3.9%;
-      top: 6%;
-      width: 74.6%;
-      height: 90%;
+      left: 3.4%;
+      top: 5.5%;
+      width: 75.8%;
+      height: 91%;
       box-sizing: border-box;
       border: 1dp #19313b;
       border-radius: 33dp 60dp 60dp 33dp;
@@ -92,12 +92,12 @@
       opacity: 0.35;
     }
 
-    /* Top-half floating rename bar (stays above Android keyboard) */
+    /* Floating rename bar directly above the horizontal divider */
     #rename-bar {
       position: absolute;
       left: 16dp;
       right: 18dp;
-      top: 14%;
+      bottom: 52%;
       height: 44dp;
       box-sizing: border-box;
       display: flex;
@@ -105,7 +105,7 @@
       align-items: center;
       padding: 4dp 6dp 4dp 12dp;
       border-radius: 18dp;
-      border: 1dp rgba(115, 217, 237, 165);
+      border: 0dp;
       background-color: #071319;
       z-index: 20;
     }
@@ -245,15 +245,15 @@
       margin-left: 8dp;
     }
 
+    /* Pure floating SVG icons: no circle background or border */
     .icon-btn {
       display: flex;
       align-items: center;
       justify-content: center;
       width: 30dp;
       height: 30dp;
-      border-radius: 15dp;
-      border: 1dp rgba(115, 217, 237, 90);
-      background-color: rgba(12, 34, 44, 218);
+      border: 0dp;
+      background-color: transparent;
       box-sizing: border-box;
       flex: 0 0 auto;
     }
@@ -263,8 +263,8 @@
     }
 
     .icon-btn.danger {
-      border: 1dp rgba(255, 118, 134, 115);
-      background-color: rgba(54, 16, 24, 218);
+      border: 0dp;
+      background-color: transparent;
     }
 
     .icon-svg {
