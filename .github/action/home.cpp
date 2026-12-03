@@ -1218,10 +1218,9 @@ void StartNewChatSession(InputState& state)
    VIEWPORT-ANCHORED LAYOUT (#chat-area + #input-bar)
 
    ChatGPT-style anchored chat behavior:
-   - Reads Android status bar / cutout height synchronously on
-     cold start so opening a saved chat after app restart
-     never clips into the top status bar corner even while
-     #input-bar is collapsed.
+   - #chat-area's top stays locked safely below the status bar
+     and >= 6% of viewport height so the first message never
+     tucks into the top corner or status bar on cold start.
    - As soon as messages reach #input-bar (from keyboard open
      or 1->4 line typing expansion), #chat-area auto-scrolls
      so the latest message never hides beneath #input-bar.
@@ -1260,23 +1259,6 @@ void SyncViewportAndChatLayout(
     if (control_height <= kGeometryEpsilon)
         return;
 
-#if defined(__ANDROID__)
-    // Query Android status bar / cutout height synchronously on cold start
-    // before the async monitor runs, so opening a saved chat right after
-    // restart never clips into the top corner while #input-bar is collapsed.
-    if (state.status_bar_top <= kGeometryEpsilon)
-    {
-        const AndroidInsets insets = QueryAndroidInsets();
-        if (insets.valid && insets.decor_height > 0 && insets.top > 0)
-        {
-            const float scale_y =
-                viewport_height / static_cast<float>(insets.decor_height);
-            state.status_bar_top =
-                static_cast<float>(insets.top) * scale_y;
-        }
-    }
-#endif
-
     const float dp_ratio = GetDpRatio(state);
     const float resting_bar_bottom =
         control_height * (kBarBottomUnits / kControlUnits);
@@ -1297,7 +1279,7 @@ void SyncViewportAndChatLayout(
         : control_height;
 
     const float top_margin = control_height * (3.5f / kControlUnits);
-    const float min_safe_top = viewport_height * 0.068f;
+    const float min_safe_top = viewport_height * 0.06f;
     const float chat_top = std::max(
         min_safe_top,
         state.status_bar_top > kGeometryEpsilon
