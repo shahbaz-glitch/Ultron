@@ -130,29 +130,35 @@
       line-height: 28dp;
     }
 
-    /* Subtle half-panel hairline separator */
+    /* Half-panel glowing cyan hairline divider */
     #history-divider {
       position: absolute;
-      left: 18dp;
-      right: 20dp;
+      left: 22dp;
+      right: 24dp;
       top: 50%;
-      height: 1dp;
+      height: 1.5dp;
+      border-radius: 1dp;
       decorator: linear-gradient(
         to right,
         transparent 0%,
-        rgba(57, 141, 165, 0.55) 20%,
-        rgba(115, 217, 237, 0.70) 50%,
-        rgba(57, 141, 165, 0.55) 80%,
+        rgba(46, 134, 158, 0.45) 14%,
+        rgba(124, 224, 242, 0.88) 38%,
+        #e8fcff 50%,
+        rgba(124, 224, 242, 0.88) 62%,
+        rgba(46, 134, 158, 0.45) 86%,
         transparent 100%
       );
+      box-shadow:
+        rgba(164, 243, 255, 0.50) 0px 0px 4px,
+        rgba(46, 185, 220, 0.30) 0px 0px 10px;
     }
 
-    /* Scrollable chat history container starting at half panel */
+    /* Scrollable chat history container starting below half-panel line */
     #history-scroll {
       position: absolute;
       left: 14dp;
       right: 16dp;
-      top: 51.5%;
+      top: 53.5%;
       bottom: 24dp;
       overflow-y: scroll;
       overflow-x: hidden;
@@ -163,10 +169,11 @@
       display: block;
       width: 100%;
       box-sizing: border-box;
-      padding-top: 4dp;
-      padding-bottom: 18dp;
+      padding-top: 6dp;
+      padding-bottom: 22dp;
     }
 
+    /* Clean boxless row */
     .history-item {
       display: flex;
       flex-direction: row;
@@ -174,21 +181,39 @@
       width: 100%;
       box-sizing: border-box;
       min-height: 44dp;
-      padding: 8dp 10dp 8dp 12dp;
-      margin-bottom: 8dp;
-      border-radius: 16dp;
-      border: 1dp rgba(25, 49, 59, 0.55);
-      background-color: rgba(10, 22, 28, 0.45);
+      padding: 10dp 10dp 10dp 14dp;
+      margin-bottom: 10dp;
+      border-radius: 14dp;
+      border: 1dp transparent;
+      background-color: transparent;
     }
 
-    .history-item.active {
-      border: 1dp rgba(115, 217, 237, 0.58);
-      background-color: rgba(16, 46, 58, 0.58);
-    }
-
+    /* Subtle highlight only when long-press actions are open */
     .history-item.actions-open {
-      border: 1dp rgba(164, 243, 255, 0.78);
-      background-color: rgba(18, 52, 66, 0.78);
+      border: 1dp rgba(115, 217, 237, 0.45);
+      background-color: rgba(14, 40, 52, 0.55);
+    }
+
+    /* Round indicator: hollow ring for saved chats */
+    .history-dot {
+      flex: 0 0 auto;
+      width: 8dp;
+      height: 8dp;
+      border-radius: 4dp;
+      box-sizing: border-box;
+      margin-right: 16dp;
+      border: 1.4dp #6b8894;
+      background-color: transparent;
+    }
+
+    /* Bright glowing solid dot for active chat */
+    .history-item.active .history-dot {
+      border: 1dp #d4fbff;
+      background-color: #a6f4ff;
+      box-shadow:
+        rgba(186, 250, 255, 0.95) 0px 0px 4px,
+        rgba(64, 214, 242, 0.80) 0px 0px 10px,
+        rgba(14, 146, 190, 0.45) 0px 0px 16px;
     }
 
     .history-title {
@@ -196,9 +221,13 @@
       min-width: 0px;
       overflow: hidden;
       white-space: nowrap;
-      font-size: 14dp;
-      line-height: 20dp;
-      color: #d8f1f8;
+      font-size: 16dp;
+      line-height: 22dp;
+      color: #a6b9c2;
+    }
+
+    .history-item.active .history-title {
+      color: #f0f9fc;
     }
 
     /* Symbol-only row actions container (moved into long-pressed row) */
