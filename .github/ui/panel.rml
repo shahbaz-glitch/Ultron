@@ -94,73 +94,66 @@
       opacity: 0.8;
     }
 
-    /* Upper-half rename bar (stays clearly above Android keyboard) */
+    /* Top-half floating rename bar (stays above Android keyboard) */
     #rename-bar {
-      display: none;
       position: absolute;
       left: 16dp;
-      right: 20dp;
+      right: 18dp;
       top: 14%;
       height: 44dp;
       box-sizing: border-box;
-      background-color: #071217;
-      border: 1dp #2a5d70;
-      border-radius: 14dp;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      padding: 4dp 6dp 4dp 12dp;
+      border-radius: 18dp;
+      border: 1dp rgba(115, 217, 237, 0.65);
+      background-color: #071319;
+      z-index: 20;
     }
 
-    #rename-bar.visible {
-      display: block;
+    #rename-bar.hidden {
+      visibility: hidden;
+      left: -2000dp;
     }
 
     #rename-input {
-      position: absolute;
-      left: 10dp;
-      right: 76dp;
-      top: 4dp;
-      height: 34dp;
-      line-height: 34dp;
+      flex: 1 1 0px;
+      min-width: 0px;
+      height: 28dp;
+      margin: 0px;
       padding: 0dp 4dp;
-      box-sizing: border-box;
+      border: 0px;
       background-color: transparent;
-      border: 0px transparent;
-      color: #e8faff;
+      color: #e9f9ff;
       font-size: 14dp;
+      line-height: 28dp;
     }
 
-    .rename-btn {
-      position: absolute;
-      top: 5dp;
-      width: 32dp;
-      height: 32dp;
-      border-radius: 10dp;
-      background-color: rgba(25, 49, 59, 0.55);
-    }
-
-    #rename-save {
-      right: 40dp;
-    }
-
-    #rename-cancel {
-      right: 5dp;
-    }
-
-    /* Subtle half-panel divider */
+    /* Subtle half-panel hairline separator */
     #history-divider {
       position: absolute;
       left: 18dp;
-      right: 22dp;
-      top: 49.5%;
+      right: 20dp;
+      top: 50%;
       height: 1dp;
-      background-color: rgba(35, 92, 112, 0.28);
+      decorator: linear-gradient(
+        to right,
+        transparent 0%,
+        rgba(57, 141, 165, 0.55) 20%,
+        rgba(115, 217, 237, 0.70) 50%,
+        rgba(57, 141, 165, 0.55) 80%,
+        transparent 100%
+      );
     }
 
-    /* Bottom-half scrollable chat history container */
+    /* Scrollable chat history container starting at half panel */
     #history-scroll {
       position: absolute;
-      left: 12dp;
+      left: 14dp;
       right: 16dp;
-      top: 51%;
-      bottom: 26dp;
+      top: 51.5%;
+      bottom: 24dp;
       overflow-y: scroll;
       overflow-x: hidden;
       box-sizing: border-box;
@@ -170,256 +163,107 @@
       display: block;
       width: 100%;
       box-sizing: border-box;
-      padding-bottom: 10dp;
+      padding-top: 4dp;
+      padding-bottom: 18dp;
     }
 
     .history-item {
-      display: block;
-      position: relative;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
       width: 100%;
-      height: 44dp;
-      margin-bottom: 6dp;
       box-sizing: border-box;
-      border-radius: 14dp;
-      border: 1dp transparent;
-      background-color: rgba(14, 28, 35, 0.42);
-      overflow: hidden;
+      min-height: 44dp;
+      padding: 8dp 10dp 8dp 12dp;
+      margin-bottom: 8dp;
+      border-radius: 16dp;
+      border: 1dp rgba(25, 49, 59, 0.55);
+      background-color: rgba(10, 22, 28, 0.45);
     }
 
     .history-item.active {
-      border: 1dp rgba(115, 217, 237, 0.35);
-      background-color: rgba(25, 58, 72, 0.45);
+      border: 1dp rgba(115, 217, 237, 0.58);
+      background-color: rgba(16, 46, 58, 0.58);
     }
 
-    .history-item.editing-actions {
-      border: 1dp rgba(115, 217, 237, 0.48);
-      background-color: rgba(20, 46, 58, 0.62);
+    .history-item.actions-open {
+      border: 1dp rgba(164, 243, 255, 0.78);
+      background-color: rgba(18, 52, 66, 0.78);
     }
 
     .history-title {
-      position: absolute;
-      left: 14dp;
-      right: 14dp;
-      top: 0dp;
-      bottom: 0dp;
-      line-height: 42dp;
-      font-size: 14dp;
-      color: #d6eef5;
-      white-space: nowrap;
+      flex: 1 1 0px;
+      min-width: 0px;
       overflow: hidden;
+      white-space: nowrap;
+      font-size: 14dp;
+      line-height: 20dp;
+      color: #d8f1f8;
     }
 
-    .history-item.active .history-title {
-      color: #effcff;
+    /* Symbol-only row actions container (moved into long-pressed row) */
+    #history-row-actions {
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      flex: 0 0 auto;
+      margin-left: 8dp;
     }
 
-    .history-item.editing-actions .history-title {
-      right: 80dp;
+    .icon-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 30dp;
+      height: 30dp;
+      border-radius: 15dp;
+      border: 1dp rgba(115, 217, 237, 0.35);
+      background-color: rgba(12, 34, 44, 0.85);
+      box-sizing: border-box;
+      flex: 0 0 auto;
     }
 
-    /* Action symbols container (shown only on long-press) */
-    .history-actions {
-      display: none;
-      position: absolute;
-      right: 6dp;
-      top: 5dp;
-      width: 68dp;
-      height: 32dp;
+    .icon-btn.spacer {
+      margin-left: 6dp;
     }
 
-    .history-item.editing-actions .history-actions {
+    .icon-btn.danger {
+      border: 1dp rgba(255, 118, 134, 0.45);
+      background-color: rgba(54, 16, 24, 0.85);
+    }
+
+    .icon-svg {
       display: block;
+      width: 16dp;
+      height: 16dp;
     }
 
-    .history-action-btn {
+    /* Off-screen parking vault for pre-parsed inline SVG actions */
+    #icon-vault {
       position: absolute;
+      left: -2000dp;
       top: 0dp;
-      width: 31dp;
-      height: 31dp;
-      border-radius: 10dp;
-      background-color: rgba(9, 22, 28, 0.85);
-      border: 1dp rgba(57, 141, 165, 0.35);
-      box-sizing: border-box;
-    }
-
-    .history-rename-btn {
-      left: 0dp;
-    }
-
-    .history-delete-btn {
-      right: 0dp;
-      border: 1dp rgba(255, 115, 130, 0.35);
-    }
-
-    /* -------------------------------------------------------
-       CRISP SYMBOL-ONLY VECTOR ICONS (NO TEXT)
-    ------------------------------------------------------- */
-
-    /* Pencil (Rename) */
-    .icon-pencil {
-      position: absolute;
-      left: 7dp;
-      top: 7dp;
-      width: 16dp;
-      height: 16dp;
-      transform: rotate(45deg);
-    }
-
-    .icon-pencil-cap {
-      position: absolute;
-      left: 5.5dp;
-      top: 1dp;
-      width: 5dp;
-      height: 2.4dp;
-      background-color: #8deeff;
-      border-radius: 1.2dp 1.2dp 0dp 0dp;
-    }
-
-    .icon-pencil-body {
-      position: absolute;
-      left: 5.5dp;
-      top: 4dp;
-      width: 5dp;
-      height: 7.5dp;
-      box-sizing: border-box;
-      border: 1.4dp #8deeff;
-    }
-
-    .icon-pencil-tip {
-      position: absolute;
-      left: 5.5dp;
-      top: 11.5dp;
-      width: 0dp;
-      height: 0dp;
-      border-left-width: 2.5dp;
-      border-left-color: transparent;
-      border-right-width: 2.5dp;
-      border-right-color: transparent;
-      border-top-width: 3.6dp;
-      border-top-color: #8deeff;
-    }
-
-    /* Dustbin (Delete) */
-    .icon-trash {
-      position: absolute;
-      left: 7dp;
-      top: 7dp;
-      width: 16dp;
-      height: 16dp;
-    }
-
-    .icon-trash-handle {
-      position: absolute;
-      left: 5.5dp;
-      top: 1dp;
-      width: 5dp;
-      height: 2.5dp;
-      box-sizing: border-box;
-      border-top-width: 1.4dp;
-      border-top-color: #ff7b89;
-      border-left-width: 1.4dp;
-      border-left-color: #ff7b89;
-      border-right-width: 1.4dp;
-      border-right-color: #ff7b89;
-      border-radius: 1.5dp 1.5dp 0dp 0dp;
-    }
-
-    .icon-trash-lid {
-      position: absolute;
-      left: 2dp;
-      top: 3.5dp;
-      width: 12dp;
-      height: 1.5dp;
-      background-color: #ff7b89;
-      border-radius: 1dp;
-    }
-
-    .icon-trash-body {
-      position: absolute;
-      left: 3.5dp;
-      top: 5dp;
-      width: 9dp;
-      height: 9.5dp;
-      box-sizing: border-box;
-      border-left-width: 1.4dp;
-      border-left-color: #ff7b89;
-      border-right-width: 1.4dp;
-      border-right-color: #ff7b89;
-      border-bottom-width: 1.4dp;
-      border-bottom-color: #ff7b89;
-      border-radius: 0dp 0dp 2dp 2dp;
-    }
-
-    .icon-trash-bar-l {
-      position: absolute;
-      left: 6.2dp;
-      top: 7dp;
-      width: 1.2dp;
-      height: 5dp;
-      background-color: #ff7b89;
-      border-radius: 0.6dp;
-    }
-
-    .icon-trash-bar-r {
-      position: absolute;
-      left: 8.6dp;
-      top: 7dp;
-      width: 1.2dp;
-      height: 5dp;
-      background-color: #ff7b89;
-      border-radius: 0.6dp;
-    }
-
-    /* Checkmark (Confirm Rename) */
-    .icon-check {
-      position: absolute;
-      left: 10dp;
-      top: 11dp;
-      width: 11dp;
-      height: 6dp;
-      box-sizing: border-box;
-      border-left-width: 2dp;
-      border-left-color: #8deeff;
-      border-bottom-width: 2dp;
-      border-bottom-color: #8deeff;
-      transform: rotate(-45deg);
-    }
-
-    /* Cross (Cancel Rename) */
-    .icon-cross-a {
-      position: absolute;
-      left: 9dp;
-      top: 15dp;
-      width: 14dp;
-      height: 1.8dp;
-      background-color: #9cb4bd;
-      border-radius: 1dp;
-      transform: rotate(45deg);
-    }
-
-    .icon-cross-b {
-      position: absolute;
-      left: 9dp;
-      top: 15dp;
-      width: 14dp;
-      height: 1.8dp;
-      background-color: #9cb4bd;
-      border-radius: 1dp;
-      transform: rotate(-45deg);
+      width: 80dp;
+      height: 40dp;
+      overflow: hidden;
+      visibility: hidden;
     }
   </style>
 </head>
 <body>
   <div id="slide-stage">
     <div id="slide-panel" class="closed">
-      <div id="rename-bar">
-        <input type="text" id="rename-input" />
-        <div id="rename-save" class="rename-btn">
-          <div class="icon-check"></div>
+      <div id="rename-bar" class="hidden">
+        <input id="rename-input" type="text" maxlength="80" />
+        <div id="rename-confirm" class="icon-btn spacer">
+          <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <path d="M5 13 L10 18 L19 7" fill="none" stroke="#8deeff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
         </div>
-        <div id="rename-cancel" class="rename-btn">
-          <div class="icon-cross-a"></div>
-          <div class="icon-cross-b"></div>
+        <div id="rename-cancel" class="icon-btn danger spacer">
+          <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <path d="M6 6 L18 18 M18 6 L6 18" fill="none" stroke="#ff8d9b" stroke-width="2.4" stroke-linecap="round" />
+          </svg>
         </div>
       </div>
 
@@ -427,6 +271,25 @@
 
       <div id="history-scroll">
         <div id="history-list"></div>
+      </div>
+
+      <div id="icon-vault">
+        <div id="history-row-actions">
+          <div id="action-rename" class="icon-btn">
+            <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+              <path d="M4 20 L8.5 19 L19.2 8.3 C20.0 7.5 20.0 6.2 19.2 5.4 L18.6 4.8 C17.8 4.0 16.5 4.0 15.7 4.8 L5 15.5 Z" fill="none" stroke="#9eeeff" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M13.8 6.7 L17.3 10.2" fill="none" stroke="#9eeeff" stroke-width="2.0" stroke-linecap="round" />
+            </svg>
+          </div>
+          <div id="action-delete" class="icon-btn danger spacer">
+            <svg class="icon-svg" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+              <path d="M4 7 H20" fill="none" stroke="#ff7e8d" stroke-width="2.0" stroke-linecap="round" />
+              <path d="M9 7 V5 C9 4.2 9.7 3.5 10.5 3.5 H13.5 C14.3 3.5 15 4.2 15 5 V7" fill="none" stroke="#ff7e8d" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M6.5 7 L7.5 19.2 C7.6 20.2 8.4 21 9.4 21 H14.6 C15.6 21 16.4 20.2 16.5 19.2 L17.5 7" fill="none" stroke="#ff7e8d" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M10.2 11.2 V16.8 M13.8 11.2 V16.8" fill="none" stroke="#ff7e8d" stroke-width="1.9" stroke-linecap="round" />
+            </svg>
+          </div>
+        </div>
       </div>
 
       <div id="slide-edge">
