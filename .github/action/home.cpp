@@ -106,10 +106,10 @@ struct TouchSample
 /* ---------------------------------------------------------
    ANDROID LIVE SYSTEM & IME INSETS (ADJUST_NOTHING)
 
-   Reads exact status bar / cutout top inset and live soft
-   keyboard bottom inset so #chat-area stays pinned below the
-   status bar and #input-bar floats cleanly above the keyboard
-   without panning the screen or resizing the GL surface.
+   Reads exact status bar / cutout top inset (ignoring immersive
+   visibility so it is accurate from frame 1 on startup) and live
+   soft keyboard bottom inset so #chat-area stays pinned below
+   the status bar and #input-bar floats cleanly above the keyboard.
 --------------------------------------------------------- */
 
 #if defined(__ANDROID__)
@@ -139,6 +139,7 @@ struct AndroidInsetsJNI
     jint ime_mask = 0;
     jint top_mask = 0;
     jmethodID window_insets_get_insets = nullptr;
+    jmethodID window_insets_get_insets_ignoring_vis = nullptr;
     jfieldID insets_top = nullptr;
     jfieldID insets_bottom = nullptr;
 
@@ -217,6 +218,8 @@ bool InitAndroidInsetsJNI(JNIEnv* env, jobject activity)
             jmethodID m_cutout = env->GetStaticMethodID(type_cls, "displayCutout", "()I");
             jmethodID m_get_insets = env->GetMethodID(
                 wi_cls, "getInsets", "(I)Landroid/graphics/Insets;");
+            jmethodID m_get_insets_ignoring_vis = env->GetMethodID(
+                wi_cls, "getInsetsIgnoringVisibility", "(I)Landroid/graphics/Insets;");
             jfieldID f_top = env->GetFieldID(insets_cls, "top", "I");
             jfieldID f_bottom = env->GetFieldID(insets_cls, "bottom", "I");
             ClearJniException(env);
@@ -231,6 +234,7 @@ bool InitAndroidInsetsJNI(JNIEnv* env, jobject activity)
                 jni.ime_mask = ime_bit;
                 jni.top_mask = status_bit | cutout_bit;
                 jni.window_insets_get_insets = m_get_insets;
+                jni.window_insets_get_insets_ignoring_vis = m_get_insets_ignoring_vis;
                 jni.insets_top = f_top;
                 jni.insets_bottom = f_bottom;
                 jni.has_api30 = true;
@@ -304,9 +308,14 @@ AndroidInsets QueryAndroidInsets()
 
                     if (root_insets)
                     {
+                        jmethodID top_method =
+                            jni.window_insets_get_insets_ignoring_vis != nullptr
+                            ? jni.window_insets_get_insets_ignoring_vis
+                            : jni.window_insets_get_insets;
+
                         jobject top_insets = env->CallObjectMethod(
                             root_insets,
-                            jni.window_insets_get_insets,
+                            top_method,
                             jni.top_mask);
                         ClearJniException(env);
 
@@ -672,6 +681,42 @@ void HideNativeScrollbars(Rml::Element* container);
 Rml::Element* AppendChatBubble(InputState& state, const Rml::String& message);
 
 
+void SyncInitialAndroidTopInset(InputState& state)
+{
+#if defined(__ANDROID__)
+    if (state.status_bar_top > kGeometryEpsilon || !state.document)
+        return;
+
+    Rml::Context* context = state.document->GetContext();
+    if (!context)
+        return;
+
+    const float viewport_height =
+        static_cast<float>(context->GetDimensions().y);
+    if (viewport_height <= kGeometryEpsilon)
+        return;
+
+    const AndroidInsets insets = QueryAndroidInsets();
+    if (insets.valid && insets.top > 0)
+    {
+        const float scale_y =
+            insets.decor_height > 0
+            ? (viewport_height / static_cast<float>(insets.decor_height))
+            : 1.0f;
+
+        const float scaled_top =
+            static_cast<float>(insets.top) * scale_y;
+        if (scaled_top > kGeometryEpsilon)
+        {
+            state.status_bar_top = scaled_top;
+        }
+    }
+#else
+    (void)state;
+#endif
+}
+
+
 /* ---------------------------------------------------------
    ELEMENT BINDING (guards against non-home documents)
 --------------------------------------------------------- */
@@ -715,6 +760,7 @@ bool BindElements(Rml::Element* source)
     state.chat = chat;
     state.input = static_cast<Rml::ElementFormControlTextArea*>(input);
 
+    SyncInitialAndroidTopInset(state);
     ConfigureChatArea(state);
     SyncViewportAndChatLayout(state, false);
     EnsureInsetsMonitor(state);
@@ -1218,9 +1264,8 @@ void StartNewChatSession(InputState& state)
    VIEWPORT-ANCHORED LAYOUT (#chat-area + #input-bar)
 
    ChatGPT-style anchored chat behavior:
-   - #chat-area's top stays locked safely below the status bar
-     and >= 6% of viewport height so the first message never
-     tucks into the top corner or status bar on cold start.
+   - #chat-area's top stays locked below the status bar so
+     messages that haven't reached #input-bar NEVER shift up.
    - As soon as messages reach #input-bar (from keyboard open
      or 1->4 line typing expansion), #chat-area auto-scrolls
      so the latest message never hides beneath #input-bar.
@@ -1278,13 +1323,11 @@ void SyncViewportAndChatLayout(
         ? state.last_bar_height
         : control_height;
 
-    const float top_margin = control_height * (3.5f / kControlUnits);
-    const float min_safe_top = viewport_height * 0.06f;
-    const float chat_top = std::max(
-        min_safe_top,
+    const float top_margin = control_height * (2.0f / kControlUnits);
+    const float chat_top =
         state.status_bar_top > kGeometryEpsilon
-            ? state.status_bar_top + top_margin
-            : control_height * (6.0f / kControlUnits));
+        ? state.status_bar_top + top_margin
+        : control_height * (11.0f / kControlUnits);
 
     const float chat_bottom =
         bar_bottom + bar_height + bar_to_chat_gap;
@@ -2899,7 +2942,6 @@ void SendCurrentMessage(InputState& state)
     }
 
     ConfigureChatArea(state);
-    SyncViewportAndChatLayout(state, false);
 
     Rml::Element* appended_bubble =
         AppendChatBubble(state, message);
@@ -4145,6 +4187,7 @@ extern "C" void UltronChat_LoadMessages(
         state.edit_backup_texts.clear();
     }
 
+    SyncInitialAndroidTopInset(state);
     ConfigureChatArea(state);
     SyncViewportAndChatLayout(state, false);
     ClearAllChatBubbles(state);
