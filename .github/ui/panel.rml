@@ -38,7 +38,7 @@
       transform: translateX(-110%);
     }
 
-    /* Integrated soft neutral slate-cyan edge */
+    /* Soft neutral right-side edge */
     #slide-edge {
       position: absolute;
       right: 0dp;
@@ -49,32 +49,32 @@
       decorator: linear-gradient(
         to bottom,
         transparent 0%,
-        #142a33 10%,
-        #224654 28%,
-        #38697a 44%,
-        #4a7f91 50%,
-        #38697a 56%,
-        #224654 72%,
-        #142a33 90%,
+        #132933 5%,
+        #214654 19%,
+        #3c6e80 43%,
+        #5b94a8 50%,
+        #3c6e80 57%,
+        #214654 81%,
+        #132933 95%,
         transparent 100%
       ) border-box;
       box-shadow:
-        rgba(74, 127, 145, 70) 0px 0px 3dp,
-        rgba(34, 70, 84, 42) 0px 0px 7dp;
+        rgba(110, 180, 200, 48) 0px 0px 2dp,
+        rgba(50, 120, 145, 26) 0px 0px 6dp;
 
       /* Gradually fade upper and lower glow */
       mask-image: linear-gradient(
         to bottom,
         transparent 0%,
-        rgba(0, 0, 0, 64) 6%,
-        #000000 16%,
-        #000000 84%,
-        rgba(0, 0, 0, 64) 94%,
+        rgba(0, 0, 0, 64) 5%,
+        #000000 15%,
+        #000000 85%,
+        rgba(0, 0, 0, 64) 95%,
         transparent 100%
       );
     }
 
-    /* Subtle muted inner highlight */
+    /* Subtle neutral inner highlight */
     #slide-edge-core {
       position: absolute;
       left: 0.5px;
@@ -83,11 +83,11 @@
       height: 100%;
       decorator: linear-gradient(
         to bottom,
-        transparent 0%,
-        #6f99a8 35%,
-        #8cb2bf 50%,
-        #6f99a8 65%,
-        transparent 100%
+        transparent,
+        #6f9eae 35%,
+        #8eb8c7 50%,
+        #6f9eae 65%,
+        transparent
       );
       opacity: 0.35;
     }
@@ -128,7 +128,7 @@
       line-height: 28dp;
     }
 
-    /* Long, razor-thin neutral half-panel horizontal separator */
+    /* Long, razor-thin, neutral half-panel horizontal separator */
     #history-divider {
       position: absolute;
       left: 3%;
@@ -138,13 +138,13 @@
       decorator: linear-gradient(
         to right,
         transparent 0%,
-        #11242c 8%,
-        #1e3e4b 24%,
-        #325d6d 42%,
-        #4e7f91 50%,
-        #325d6d 58%,
-        #1e3e4b 76%,
-        #11242c 92%,
+        #12262f 7%,
+        #234756 22%,
+        #417284 41%,
+        #6c9eb0 50%,
+        #417284 59%,
+        #234756 78%,
+        #12262f 93%,
         transparent 100%
       ) border-box;
     }
@@ -225,11 +225,15 @@
       height: 8dp;
     }
 
-    /* Active chat minor soft cyan glow (RmlUi 0-255 alpha) */
+    /* Active chat very subtle neutral glow */
     .history-item.active .history-dot {
       box-shadow:
-        rgba(141, 238, 255, 160) 0px 0px 4dp,
-        rgba(50, 191, 224, 85) 0px 0px 8dp;
+        rgba(120, 195, 215, 65) 0px 0px 3dp,
+        rgba(60, 135, 160, 28) 0px 0px 6dp;
+    }
+
+    .history-item.active .dot-svg {
+      opacity: 0.82;
     }
 
     /* Symbol-only row actions container (moved into long-pressed row) */
