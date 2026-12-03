@@ -93,11 +93,342 @@
       );
       opacity: 0.8;
     }
+
+    /* Upper-half rename bar (stays clearly above Android keyboard) */
+    #rename-bar {
+      display: none;
+      position: absolute;
+      left: 16dp;
+      right: 20dp;
+      top: 14%;
+      height: 44dp;
+      box-sizing: border-box;
+      background-color: #071217;
+      border: 1dp #2a5d70;
+      border-radius: 14dp;
+    }
+
+    #rename-bar.visible {
+      display: block;
+    }
+
+    #rename-input {
+      position: absolute;
+      left: 10dp;
+      right: 76dp;
+      top: 4dp;
+      height: 34dp;
+      line-height: 34dp;
+      padding: 0dp 4dp;
+      box-sizing: border-box;
+      background-color: transparent;
+      border: 0px transparent;
+      color: #e8faff;
+      font-size: 14dp;
+    }
+
+    .rename-btn {
+      position: absolute;
+      top: 5dp;
+      width: 32dp;
+      height: 32dp;
+      border-radius: 10dp;
+      background-color: rgba(25, 49, 59, 0.55);
+    }
+
+    #rename-save {
+      right: 40dp;
+    }
+
+    #rename-cancel {
+      right: 5dp;
+    }
+
+    /* Subtle half-panel divider */
+    #history-divider {
+      position: absolute;
+      left: 18dp;
+      right: 22dp;
+      top: 49.5%;
+      height: 1dp;
+      background-color: rgba(35, 92, 112, 0.28);
+    }
+
+    /* Bottom-half scrollable chat history container */
+    #history-scroll {
+      position: absolute;
+      left: 12dp;
+      right: 16dp;
+      top: 51%;
+      bottom: 26dp;
+      overflow-y: scroll;
+      overflow-x: hidden;
+      box-sizing: border-box;
+    }
+
+    #history-list {
+      display: block;
+      width: 100%;
+      box-sizing: border-box;
+      padding-bottom: 10dp;
+    }
+
+    .history-item {
+      display: block;
+      position: relative;
+      width: 100%;
+      height: 44dp;
+      margin-bottom: 6dp;
+      box-sizing: border-box;
+      border-radius: 14dp;
+      border: 1dp transparent;
+      background-color: rgba(14, 28, 35, 0.42);
+      overflow: hidden;
+    }
+
+    .history-item.active {
+      border: 1dp rgba(115, 217, 237, 0.35);
+      background-color: rgba(25, 58, 72, 0.45);
+    }
+
+    .history-item.editing-actions {
+      border: 1dp rgba(115, 217, 237, 0.48);
+      background-color: rgba(20, 46, 58, 0.62);
+    }
+
+    .history-title {
+      position: absolute;
+      left: 14dp;
+      right: 14dp;
+      top: 0dp;
+      bottom: 0dp;
+      line-height: 42dp;
+      font-size: 14dp;
+      color: #d6eef5;
+      white-space: nowrap;
+      overflow: hidden;
+    }
+
+    .history-item.active .history-title {
+      color: #effcff;
+    }
+
+    .history-item.editing-actions .history-title {
+      right: 80dp;
+    }
+
+    /* Action symbols container (shown only on long-press) */
+    .history-actions {
+      display: none;
+      position: absolute;
+      right: 6dp;
+      top: 5dp;
+      width: 68dp;
+      height: 32dp;
+    }
+
+    .history-item.editing-actions .history-actions {
+      display: block;
+    }
+
+    .history-action-btn {
+      position: absolute;
+      top: 0dp;
+      width: 31dp;
+      height: 31dp;
+      border-radius: 10dp;
+      background-color: rgba(9, 22, 28, 0.85);
+      border: 1dp rgba(57, 141, 165, 0.35);
+      box-sizing: border-box;
+    }
+
+    .history-rename-btn {
+      left: 0dp;
+    }
+
+    .history-delete-btn {
+      right: 0dp;
+      border: 1dp rgba(255, 115, 130, 0.35);
+    }
+
+    /* -------------------------------------------------------
+       CRISP SYMBOL-ONLY VECTOR ICONS (NO TEXT)
+    ------------------------------------------------------- */
+
+    /* Pencil (Rename) */
+    .icon-pencil {
+      position: absolute;
+      left: 7dp;
+      top: 7dp;
+      width: 16dp;
+      height: 16dp;
+      transform: rotate(45deg);
+    }
+
+    .icon-pencil-cap {
+      position: absolute;
+      left: 5.5dp;
+      top: 1dp;
+      width: 5dp;
+      height: 2.4dp;
+      background-color: #8deeff;
+      border-radius: 1.2dp 1.2dp 0dp 0dp;
+    }
+
+    .icon-pencil-body {
+      position: absolute;
+      left: 5.5dp;
+      top: 4dp;
+      width: 5dp;
+      height: 7.5dp;
+      box-sizing: border-box;
+      border: 1.4dp #8deeff;
+    }
+
+    .icon-pencil-tip {
+      position: absolute;
+      left: 5.5dp;
+      top: 11.5dp;
+      width: 0dp;
+      height: 0dp;
+      border-left-width: 2.5dp;
+      border-left-color: transparent;
+      border-right-width: 2.5dp;
+      border-right-color: transparent;
+      border-top-width: 3.6dp;
+      border-top-color: #8deeff;
+    }
+
+    /* Dustbin (Delete) */
+    .icon-trash {
+      position: absolute;
+      left: 7dp;
+      top: 7dp;
+      width: 16dp;
+      height: 16dp;
+    }
+
+    .icon-trash-handle {
+      position: absolute;
+      left: 5.5dp;
+      top: 1dp;
+      width: 5dp;
+      height: 2.5dp;
+      box-sizing: border-box;
+      border-top-width: 1.4dp;
+      border-top-color: #ff7b89;
+      border-left-width: 1.4dp;
+      border-left-color: #ff7b89;
+      border-right-width: 1.4dp;
+      border-right-color: #ff7b89;
+      border-radius: 1.5dp 1.5dp 0dp 0dp;
+    }
+
+    .icon-trash-lid {
+      position: absolute;
+      left: 2dp;
+      top: 3.5dp;
+      width: 12dp;
+      height: 1.5dp;
+      background-color: #ff7b89;
+      border-radius: 1dp;
+    }
+
+    .icon-trash-body {
+      position: absolute;
+      left: 3.5dp;
+      top: 5dp;
+      width: 9dp;
+      height: 9.5dp;
+      box-sizing: border-box;
+      border-left-width: 1.4dp;
+      border-left-color: #ff7b89;
+      border-right-width: 1.4dp;
+      border-right-color: #ff7b89;
+      border-bottom-width: 1.4dp;
+      border-bottom-color: #ff7b89;
+      border-radius: 0dp 0dp 2dp 2dp;
+    }
+
+    .icon-trash-bar-l {
+      position: absolute;
+      left: 6.2dp;
+      top: 7dp;
+      width: 1.2dp;
+      height: 5dp;
+      background-color: #ff7b89;
+      border-radius: 0.6dp;
+    }
+
+    .icon-trash-bar-r {
+      position: absolute;
+      left: 8.6dp;
+      top: 7dp;
+      width: 1.2dp;
+      height: 5dp;
+      background-color: #ff7b89;
+      border-radius: 0.6dp;
+    }
+
+    /* Checkmark (Confirm Rename) */
+    .icon-check {
+      position: absolute;
+      left: 10dp;
+      top: 11dp;
+      width: 11dp;
+      height: 6dp;
+      box-sizing: border-box;
+      border-left-width: 2dp;
+      border-left-color: #8deeff;
+      border-bottom-width: 2dp;
+      border-bottom-color: #8deeff;
+      transform: rotate(-45deg);
+    }
+
+    /* Cross (Cancel Rename) */
+    .icon-cross-a {
+      position: absolute;
+      left: 9dp;
+      top: 15dp;
+      width: 14dp;
+      height: 1.8dp;
+      background-color: #9cb4bd;
+      border-radius: 1dp;
+      transform: rotate(45deg);
+    }
+
+    .icon-cross-b {
+      position: absolute;
+      left: 9dp;
+      top: 15dp;
+      width: 14dp;
+      height: 1.8dp;
+      background-color: #9cb4bd;
+      border-radius: 1dp;
+      transform: rotate(-45deg);
+    }
   </style>
 </head>
 <body>
   <div id="slide-stage">
     <div id="slide-panel" class="closed">
+      <div id="rename-bar">
+        <input type="text" id="rename-input" />
+        <div id="rename-save" class="rename-btn">
+          <div class="icon-check"></div>
+        </div>
+        <div id="rename-cancel" class="rename-btn">
+          <div class="icon-cross-a"></div>
+          <div class="icon-cross-b"></div>
+        </div>
+      </div>
+
+      <div id="history-divider"></div>
+
+      <div id="history-scroll">
+        <div id="history-list"></div>
+      </div>
+
       <div id="slide-edge">
         <div id="slide-edge-core"></div>
       </div>
