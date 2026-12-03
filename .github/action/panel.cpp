@@ -1,34 +1,47 @@
 // panel.cpp
 // Standalone C++20 overlay module:
 // - Finger swipe, backdrop tap, and Back-button control for #slide-panel
-// - Permanent chat history storage (SDL_GetPrefPath)
-// - Bottom-half smooth scrollable history list with VSync momentum
-// - Long-press (~600ms) symbol-only Rename & Delete controls
+// - Half-panel persistent chat history (saved via SDL_GetPrefPath)
+// - Smooth vertical momentum scroll inside #history-scroll
+// - Long-press symbol-only Rename (pencil) & Delete (dustbin) actions
 
 #include "ultron_api.h"
 
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_filesystem.h>
-
 #include <RmlUi/Core/Context.h>
 #include <RmlUi/Core/Element.h>
 #include <RmlUi/Core/ElementDocument.h>
 #include <RmlUi/Core/Elements/ElementFormControlInput.h>
 #include <RmlUi/Core/Event.h>
+#include <RmlUi/Core/Property.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
-// Weak hook implemented in home.cpp to load/clear bubbles in #chat-area.
-__attribute__((weak)) void UltronChat_LoadConversation(
-    const std::vector<Rml::String>& messages);
+// -----------------------------------------------------------------------------
+// Cross-module bridge exported by home.cpp
+// -----------------------------------------------------------------------------
+
+using UltronChatHistorySyncCallback = void (*)(const char* const* messages, size_t count);
+using UltronChatNewSessionCallback = void (*)();
+
+extern "C" void UltronChat_SetHistoryCallbacks(
+    UltronChatHistorySyncCallback on_messages_changed,
+    UltronChatNewSessionCallback on_new_chat_requested);
+
+extern "C" void UltronChat_LoadMessages(
+    const char* const* messages,
+    size_t count);
 
 namespace
 {
@@ -38,37 +51,42 @@ constexpr const char* kPanelElementId = "slide-panel";
 constexpr const char* kClosedClass = "closed";
 constexpr const char* kHistoryScrollId = "history-scroll";
 constexpr const char* kHistoryListId = "history-list";
+constexpr const char* kIconVaultId = "icon-vault";
+constexpr const char* kRowActionsId = "history-row-actions";
+constexpr const char* kActionRenameId = "action-rename";
+constexpr const char* kActionDeleteId = "action-delete";
 constexpr const char* kRenameBarId = "rename-bar";
 constexpr const char* kRenameInputId = "rename-input";
-constexpr const char* kRenameSaveId = "rename-save";
+constexpr const char* kRenameConfirmId = "rename-confirm";
 constexpr const char* kRenameCancelId = "rename-cancel";
 
-constexpr char kHistoryMagic[8] = {'U', 'L', 'T', 'R', 'H', 'I', 'S', 'T'};
-constexpr uint32_t kHistoryVersion = 1;
-constexpr size_t kMaxStoredSessions = 500;
-constexpr size_t kMaxMessagesPerSession = 2000;
-constexpr size_t kMaxStringBytes = 262144;
-constexpr size_t kMaxDisplayTitleChars = 28;
+constexpr char kStorageMagic[4] = {'U', 'L', 'T', 'H'};
+constexpr uint32_t kStorageVersion = 1;
+constexpr const char* kStorageFileName = "chat_history_v1.dat";
+constexpr const char* kStorageTempName = "chat_history_v1.dat.tmp";
 
 // Normalized screen coordinates (0.0f .. 1.0f)
-constexpr float kSwipeDistanceX = 0.09f;
-constexpr float kQuickFlickDistanceX = 0.05f;
-constexpr Uint64 kQuickFlickMaxMs = 260;
-constexpr float kHorizontalDominance = 1.4f;
-constexpr float kVerticalCancelY = 0.06f;
-constexpr float kBackdropTapMaxMove = 0.03f;
-constexpr float kPanelRightEdgeNorm = 0.785f;
-constexpr Uint64 kClickSuppressMs = 120;
-constexpr Uint64 kCloseFallbackMs = 780;
-constexpr float kOpenMaxStartX = 1.0f;
+constexpr float kSwipeDistanceX = 0.09f;         // 9% screen width -> instant slide
+constexpr float kQuickFlickDistanceX = 0.05f;    // 5% screen width for fast flick
+constexpr Uint64 kQuickFlickMaxMs = 260;         // fast flick time window
+constexpr float kHorizontalDominance = 1.4f;     // |dx| must be >= 1.4 * |dy|
+constexpr float kVerticalCancelY = 0.06f;        // cancel if user is scrolling vertically
+constexpr float kBackdropTapMaxMove = 0.03f;     // max finger drift for backdrop tap-to-close
+constexpr float kPanelRightEdgeNorm = 0.785f;    // left(3.9%) + width(74.6%)
+constexpr Uint64 kClickSuppressMs = 140;         // block accidental click right after swipe/touch
+constexpr Uint64 kCloseFallbackMs = 780;         // matches 0.72s CSS transition + safety margin
 
-// History interaction & scroll physics
-constexpr Uint64 kLongPressDurationMs = 600;
+// History interaction & smooth scroll physics
+constexpr Uint64 kHistoryLongPressMs = 600;
+constexpr float kHistoryDragThresholdDp = 9.0f;
+constexpr float kGeometryEpsilon = 0.5f;
 constexpr size_t kVelocitySampleCapacity = 8;
 constexpr Uint64 kVelocityWindowMs = 100;
 constexpr Uint64 kFlingStationaryCutoffMs = 65;
 constexpr float kMomentumFriction = 3.2f;
-constexpr float kGeometryEpsilon = 0.5f;
+
+// Keep 1.0f to allow right-swipe anywhere on screen.
+constexpr float kOpenMaxStartX = 1.0f;
 
 enum class PanelPhase
 {
@@ -81,13 +99,14 @@ enum class PanelPhase
 enum class PanelTouchMode
 {
     None,
-    SwipeOrBackdrop,
+    SwipeOnly,
     HistoryList,
-    RenameButton,
-    DeleteButton,
+    ActionRename,
+    ActionDelete,
     RenameInput,
-    RenameSave,
-    RenameCancel
+    RenameConfirm,
+    RenameCancel,
+    RenameGuard
 };
 
 struct FingerKey
@@ -107,40 +126,53 @@ struct TouchSample
 struct ChatSession
 {
     uint64_t id = 0;
+    std::string title;
     bool custom_title = false;
-    Rml::String title;
-    std::vector<Rml::String> messages;
+    std::vector<std::string> messages;
+};
+
+struct RowBinding
+{
+    uint64_t session_id = 0;
+    Rml::Element* element = nullptr;
 };
 
 struct PanelState
 {
-    // Slide panel overlay state
     PanelPhase phase = PanelPhase::Hidden;
     bool using_overlay = false;
     int open_wait_frames = 0;
     Uint64 close_start_ms = 0;
 
-    // Bound RmlUi elements
-    Rml::ElementDocument* document = nullptr;
-    Rml::Element* panel = nullptr;
+    // Bound RmlUi elements inside panel.rml
+    Rml::ElementDocument* panel_doc = nullptr;
+    Rml::Element* panel_el = nullptr;
     Rml::Element* history_scroll = nullptr;
     Rml::Element* history_list = nullptr;
+    Rml::Element* icon_vault = nullptr;
+    Rml::Element* row_actions = nullptr;
+    Rml::Element* action_rename = nullptr;
+    Rml::Element* action_delete = nullptr;
     Rml::Element* rename_bar = nullptr;
     Rml::ElementFormControlInput* rename_input = nullptr;
-    Rml::Element* rename_save = nullptr;
+    Rml::Element* rename_confirm = nullptr;
     Rml::Element* rename_cancel = nullptr;
-    std::string inherited_font_family;
 
-    // Persistent chat history
-    bool history_loaded = false;
-    uint64_t next_chat_id = 1;
-    uint64_t active_chat_id = 0;
-    uint64_t action_chat_id = 0;
-    uint64_t renaming_chat_id = 0;
-    bool rename_open = false;
+    bool font_synced = false;
+    bool storage_loaded = false;
+    bool callbacks_bound = false;
+    bool list_dirty = true;
+
+    // Persistent chat history store
+    uint64_t next_session_id = 1;
+    uint64_t active_session_id = 0;
+    uint64_t action_session_id = 0;
+    uint64_t rename_session_id = 0;
+    bool rename_active = false;
     std::vector<ChatSession> sessions;
+    std::vector<RowBinding> row_bindings;
 
-    // Finger gesture & history scroll state
+    // Touch & gesture state
     std::vector<FingerKey> active_fingers;
     FingerKey tracked_finger{};
     PanelTouchMode touch_mode = PanelTouchMode::None;
@@ -150,12 +182,11 @@ struct PanelState
     bool is_scrolling_history = false;
     bool touch_moved = false;
     bool caught_momentum = false;
-    uint64_t pressed_chat_id = 0;
 
-    float start_x = 0.0f;
-    float start_y = 0.0f;
-    float start_px_x = 0.0f;
-    float start_px_y = 0.0f;
+    float start_x = 0.0f;          // normalized 0..1
+    float start_y = 0.0f;          // normalized 0..1
+    float start_px_x = 0.0f;       // pixels
+    float start_px_y = 0.0f;       // pixels
     float start_scroll_top = 0.0f;
     Uint64 start_ms = 0;
     Uint64 last_motion_ms = 0;
@@ -163,17 +194,16 @@ struct PanelState
     std::array<TouchSample, kVelocitySampleCapacity> velocity_samples{};
     size_t velocity_sample_count = 0;
 
-    // History long-press state
-    bool long_press_pending = false;
-    bool long_press_triggered = false;
-    Uint64 long_press_start_ms = 0;
-    uint64_t long_press_chat_id = 0;
+    // Long-press state on a history row
+    bool lp_pending = false;
+    bool lp_triggered = false;
+    uint64_t lp_session_id = 0;
+    Uint64 lp_start_ms = 0;
 
-    // History momentum state
+    // Smooth momentum scroll for #history-scroll
     bool momentum_active = false;
-    float momentum_scroll_pos = 0.0f;
+    float momentum_pos = 0.0f;
     float momentum_velocity = 0.0f;
-    Uint64 momentum_last_ms = 0;
 
     Uint64 suppress_click_until_ms = 0;
 
@@ -185,12 +215,11 @@ struct PanelState
         is_scrolling_history = false;
         touch_moved = false;
         caught_momentum = false;
-        pressed_chat_id = 0;
         velocity_sample_count = 0;
-        long_press_pending = false;
-        long_press_triggered = false;
-        long_press_start_ms = 0;
-        long_press_chat_id = 0;
+        lp_pending = false;
+        lp_triggered = false;
+        lp_session_id = 0;
+        lp_start_ms = 0;
     }
 
     void ResetAll() noexcept
@@ -206,14 +235,23 @@ struct PanelState
 PanelState g_state;
 
 // -----------------------------------------------------------------------------
+// Forward declarations
+// -----------------------------------------------------------------------------
+
+void RebuildHistoryList();
+void HideRowActions();
+void CancelRename(bool dismiss_keyboard);
+bool RequestClose();
+
+// -----------------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------------
 
 float GetDpRatio()
 {
-    if (g_state.document)
+    if (g_state.panel_doc != nullptr)
     {
-        if (Rml::Context* context = g_state.document->GetContext())
+        if (Rml::Context* context = g_state.panel_doc->GetContext())
             return std::max(context->GetDensityIndependentPixelRatio(), 1.0f);
     }
     return 1.0f;
@@ -221,14 +259,14 @@ float GetDpRatio()
 
 void HideNativeScrollbars(Rml::Element* container)
 {
-    if (!container)
+    if (container == nullptr)
         return;
 
     const int count = container->GetNumChildren(true);
     for (int i = 0; i < count; ++i)
     {
         Rml::Element* child = container->GetChild(i);
-        if (!child)
+        if (child == nullptr)
             continue;
 
         const Rml::String& tag = child->GetTagName();
@@ -245,21 +283,130 @@ void HideNativeScrollbars(Rml::Element* container)
     }
 }
 
+void DismissRenameKeyboard()
+{
+    if (g_state.rename_input != nullptr)
+        g_state.rename_input->Blur();
+
+    if (SDL_Window* window = SDL_GetKeyboardFocus())
+    {
+        SDL_ClearComposition(window);
+        if (SDL_TextInputActive(window))
+            SDL_StopTextInput(window);
+    }
+}
+
+std::string TrimWhitespace(std::string_view input)
+{
+    size_t start = 0;
+    while (start < input.size() &&
+           std::isspace(static_cast<unsigned char>(input[start])) != 0)
+    {
+        ++start;
+    }
+
+    size_t end = input.size();
+    while (end > start &&
+           std::isspace(static_cast<unsigned char>(input[end - 1])) != 0)
+    {
+        --end;
+    }
+
+    return std::string(input.substr(start, end - start));
+}
+
+// Builds a clean single-line UTF-8 safe title from the first message.
+std::string MakeAutoTitle(std::string_view message)
+{
+    std::string cleaned;
+    cleaned.reserve(std::min<size_t>(message.size(), 96));
+
+    bool prev_space = true;
+    for (const char ch : message)
+    {
+        if (ch == '\r' || ch == '\n')
+        {
+            if (!cleaned.empty())
+                break;
+            continue;
+        }
+
+        if (std::isspace(static_cast<unsigned char>(ch)) != 0)
+        {
+            if (!prev_space)
+            {
+                cleaned.push_back(' ');
+                prev_space = true;
+            }
+        }
+        else
+        {
+            cleaned.push_back(ch);
+            prev_space = false;
+        }
+    }
+
+    while (!cleaned.empty() && cleaned.back() == ' ')
+        cleaned.pop_back();
+
+    if (cleaned.empty())
+        return "Chat";
+
+    constexpr size_t kMaxCodepoints = 30;
+    size_t codepoints = 0;
+    size_t cut_index = cleaned.size();
+
+    for (size_t i = 0; i < cleaned.size(); ++i)
+    {
+        const unsigned char byte = static_cast<unsigned char>(cleaned[i]);
+        if ((byte & 0xC0u) != 0x80u)
+        {
+            if (codepoints == kMaxCodepoints)
+            {
+                cut_index = i;
+                break;
+            }
+            ++codepoints;
+        }
+    }
+
+    if (cut_index < cleaned.size())
+    {
+        cleaned.resize(cut_index);
+        while (!cleaned.empty() && cleaned.back() == ' ')
+            cleaned.pop_back();
+        cleaned += "...";
+    }
+
+    return cleaned;
+}
+
+bool IsPointInsideElement(Rml::Element* element, float x, float y, float pad)
+{
+    if (element == nullptr || !element->IsVisible())
+        return false;
+
+    const Rml::Vector2f pos = element->GetAbsoluteOffset(Rml::BoxArea::Border);
+    const Rml::Vector2f size = element->GetBox().GetSize(Rml::BoxArea::Border);
+
+    if (size.x <= 0.0f || size.y <= 0.0f)
+        return false;
+
+    return x >= pos.x - pad &&
+           x <= pos.x + size.x + pad &&
+           y >= pos.y - pad &&
+           y <= pos.y + size.y + pad;
+}
+
 float GetMaxHistoryScroll()
 {
-    if (!g_state.history_scroll)
+    if (g_state.history_scroll == nullptr)
         return 0.0f;
 
     return std::max(
         0.0f,
         g_state.history_scroll->GetScrollHeight() -
             g_state.history_scroll->GetClientHeight());
-}
-
-void StopHistoryMomentum()
-{
-    g_state.momentum_active = false;
-    g_state.momentum_velocity = 0.0f;
 }
 
 void PushVelocitySample(Uint64 time_ms, float y)
@@ -318,294 +465,221 @@ float ComputeFlingVelocity(Uint64 release_ms)
     return -(newest.y - oldest->y) / dt_sec;
 }
 
-bool IsPointInsideElement(Rml::Element* element, float x, float y, float pad = 0.0f)
+void StartHistoryMomentum(float velocity_px_per_sec)
 {
-    if (!element || !element->IsVisible())
-        return false;
-
-    const Rml::Vector2f pos = element->GetAbsoluteOffset(Rml::BoxArea::Border);
-    const Rml::Vector2f size = element->GetBox().GetSize(Rml::BoxArea::Border);
-
-    if (size.x <= 0.0f || size.y <= 0.0f)
-        return false;
-
-    return x >= pos.x - pad &&
-           x <= pos.x + size.x + pad &&
-           y >= pos.y - pad &&
-           y <= pos.y + size.y + pad;
-}
-
-Rml::String TrimSpaces(const Rml::String& text)
-{
-    size_t start = 0;
-    while (start < text.size() &&
-           std::isspace(static_cast<unsigned char>(text[start])) != 0)
+    if (g_state.history_scroll == nullptr || GetMaxHistoryScroll() <= kGeometryEpsilon)
     {
-        ++start;
+        g_state.momentum_active = false;
+        g_state.momentum_velocity = 0.0f;
+        return;
     }
 
-    size_t end = text.size();
-    while (end > start &&
-           std::isspace(static_cast<unsigned char>(text[end - 1])) != 0)
+    const float dp_ratio = GetDpRatio();
+    const float min_fling = 110.0f * dp_ratio;
+    if (std::fabs(velocity_px_per_sec) < min_fling)
     {
-        --end;
+        g_state.momentum_active = false;
+        g_state.momentum_velocity = 0.0f;
+        return;
     }
 
-    return text.substr(start, end - start);
-}
-
-// Collapses whitespace to single spaces and safely truncates UTF-8 text.
-Rml::String FormatDisplayTitle(const Rml::String& raw)
-{
-    Rml::String clean;
-    clean.reserve(std::min(raw.size(), size_t{96}));
-
-    bool last_space = true;
-    for (const char ch : raw)
-    {
-        const unsigned char uch = static_cast<unsigned char>(ch);
-        if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ')
-        {
-            if (!last_space)
-            {
-                clean.push_back(' ');
-                last_space = true;
-            }
-        }
-        else if (uch >= 0x20)
-        {
-            clean.push_back(ch);
-            last_space = false;
-        }
-    }
-
-    while (!clean.empty() && clean.back() == ' ')
-        clean.pop_back();
-
-    if (clean.empty())
-        return "New Chat";
-
-    // Count UTF-8 code points to avoid slicing multi-byte characters.
-    size_t codepoints = 0;
-    size_t cut_byte = clean.size();
-    for (size_t i = 0; i < clean.size();)
-    {
-        const unsigned char byte = static_cast<unsigned char>(clean[i]);
-        size_t char_len = 1;
-        if ((byte & 0xE0) == 0xC0) char_len = 2;
-        else if ((byte & 0xF0) == 0xE0) char_len = 3;
-        else if ((byte & 0xF8) == 0xF0) char_len = 4;
-
-        if (i + char_len > clean.size())
-            break;
-
-        ++codepoints;
-        i += char_len;
-
-        if (codepoints == kMaxDisplayTitleChars && i < clean.size())
-        {
-            cut_byte = i;
-            break;
-        }
-    }
-
-    if (cut_byte < clean.size())
-    {
-        Rml::String out = clean.substr(0, cut_byte);
-        while (!out.empty() && out.back() == ' ')
-            out.pop_back();
-        out += "...";
-        return out;
-    }
-
-    return clean;
-}
-
-void DismissPanelKeyboard()
-{
-    if (g_state.rename_input)
-        g_state.rename_input->Blur();
-
-    if (SDL_Window* window = SDL_GetKeyboardFocus())
-    {
-        SDL_ClearComposition(window);
-        if (SDL_TextInputActive(window))
-            SDL_StopTextInput(window);
-    }
+    const float max_fling = 3600.0f * dp_ratio;
+    g_state.momentum_active = true;
+    g_state.momentum_pos = g_state.history_scroll->GetScrollTop();
+    g_state.momentum_velocity =
+        std::clamp(velocity_px_per_sec, -max_fling, max_fling);
 }
 
 // -----------------------------------------------------------------------------
-// Permanent storage (SDL_GetPrefPath)
+// Permanent storage (SDL_GetPrefPath — Android internal storage & desktop)
 // -----------------------------------------------------------------------------
 
-std::string GetHistoryFilePath()
+std::string GetStorageDirectory()
 {
-    char* pref_path = SDL_GetPrefPath("Ultron", "Ultron");
-    if (!pref_path)
+    char* pref = SDL_GetPrefPath("Ultron", "ObsidianWing");
+    if (pref == nullptr)
         return {};
 
-    std::string path(pref_path);
-    SDL_free(pref_path);
-
-    if (!path.empty() && path.back() != '/' && path.back() != '\\')
-        path.push_back('/');
-
-    path += "chat_history.dat";
-    return path;
+    std::string dir(pref);
+    SDL_free(pref);
+    return dir;
 }
 
-bool WriteAll(SDL_IOStream* stream, const void* data, size_t size)
+bool WriteExact(SDL_IOStream* stream, const void* data, size_t bytes)
 {
-    return size == 0 || SDL_WriteIO(stream, data, size) == size;
+    if (bytes == 0)
+        return true;
+    return SDL_WriteIO(stream, data, bytes) == bytes;
 }
 
-bool ReadAll(SDL_IOStream* stream, void* data, size_t size)
+bool ReadExact(SDL_IOStream* stream, void* data, size_t bytes)
 {
-    return size == 0 || SDL_ReadIO(stream, data, size) == size;
+    if (bytes == 0)
+        return true;
+    return SDL_ReadIO(stream, data, bytes) == bytes;
+}
+
+bool WriteHistoryFile(const std::string& path)
+{
+    SDL_IOStream* stream = SDL_IOFromFile(path.c_str(), "wb");
+    if (stream == nullptr)
+        return false;
+
+    const uint32_t version = kStorageVersion;
+    const uint64_t next_id = g_state.next_session_id;
+    const uint32_t session_count =
+        static_cast<uint32_t>(g_state.sessions.size());
+
+    bool ok =
+        WriteExact(stream, kStorageMagic, sizeof(kStorageMagic)) &&
+        WriteExact(stream, &version, sizeof(version)) &&
+        WriteExact(stream, &next_id, sizeof(next_id)) &&
+        WriteExact(stream, &session_count, sizeof(session_count));
+
+    for (const ChatSession& session : g_state.sessions)
+    {
+        if (!ok)
+            break;
+
+        const uint64_t id = session.id;
+        const uint8_t custom = session.custom_title ? 1u : 0u;
+        const uint32_t title_len = static_cast<uint32_t>(session.title.size());
+        const uint32_t msg_count = static_cast<uint32_t>(session.messages.size());
+
+        ok = WriteExact(stream, &id, sizeof(id)) &&
+             WriteExact(stream, &custom, sizeof(custom)) &&
+             WriteExact(stream, &title_len, sizeof(title_len)) &&
+             WriteExact(stream, session.title.data(), title_len) &&
+             WriteExact(stream, &msg_count, sizeof(msg_count));
+
+        for (const std::string& msg : session.messages)
+        {
+            if (!ok)
+                break;
+            const uint32_t msg_len = static_cast<uint32_t>(msg.size());
+            ok = WriteExact(stream, &msg_len, sizeof(msg_len)) &&
+                 WriteExact(stream, msg.data(), msg_len);
+        }
+    }
+
+    const bool closed = SDL_CloseIO(stream);
+    return ok && closed;
 }
 
 void SaveHistoryToDisk()
 {
-    const std::string final_path = GetHistoryFilePath();
-    if (final_path.empty())
+    const std::string dir = GetStorageDirectory();
+    if (dir.empty())
         return;
 
-    const std::string temp_path = final_path + ".tmp";
-    SDL_IOStream* stream = SDL_IOFromFile(temp_path.c_str(), "wb");
-    if (!stream)
-        return;
+    const std::string final_path = dir + kStorageFileName;
+    const std::string temp_path = dir + kStorageTempName;
 
-    bool ok = WriteAll(stream, kHistoryMagic, sizeof(kHistoryMagic));
-    const uint32_t version = kHistoryVersion;
-    ok = ok && WriteAll(stream, &version, sizeof(version));
-    ok = ok && WriteAll(stream, &g_state.next_chat_id, sizeof(g_state.next_chat_id));
-
-    const uint32_t count = static_cast<uint32_t>(
-        std::min(g_state.sessions.size(), kMaxStoredSessions));
-    ok = ok && WriteAll(stream, &count, sizeof(count));
-
-    for (uint32_t i = 0; i < count && ok; ++i)
+    if (WriteHistoryFile(temp_path))
     {
-        const ChatSession& s = g_state.sessions[i];
-        const uint8_t custom = s.custom_title ? 1 : 0;
-        const uint32_t title_len = static_cast<uint32_t>(
-            std::min(s.title.size(), kMaxStringBytes));
-        const uint32_t msg_count = static_cast<uint32_t>(
-            std::min(s.messages.size(), kMaxMessagesPerSession));
-
-        ok = ok && WriteAll(stream, &s.id, sizeof(s.id));
-        ok = ok && WriteAll(stream, &custom, sizeof(custom));
-        ok = ok && WriteAll(stream, &title_len, sizeof(title_len));
-        ok = ok && WriteAll(stream, s.title.data(), title_len);
-        ok = ok && WriteAll(stream, &msg_count, sizeof(msg_count));
-
-        for (uint32_t m = 0; m < msg_count && ok; ++m)
+        if (std::rename(temp_path.c_str(), final_path.c_str()) != 0)
         {
-            const Rml::String& msg = s.messages[m];
-            const uint32_t msg_len = static_cast<uint32_t>(
-                std::min(msg.size(), kMaxStringBytes));
-            ok = ok && WriteAll(stream, &msg_len, sizeof(msg_len));
-            ok = ok && WriteAll(stream, msg.data(), msg_len);
+            std::remove(final_path.c_str());
+            if (std::rename(temp_path.c_str(), final_path.c_str()) != 0)
+            {
+                std::remove(temp_path.c_str());
+                WriteHistoryFile(final_path);
+            }
         }
-    }
-
-    SDL_CloseIO(stream);
-
-    if (ok)
-    {
-        if (!SDL_RenamePath(temp_path.c_str(), final_path.c_str()))
-        {
-            SDL_RemovePath(final_path.c_str());
-            SDL_RenamePath(temp_path.c_str(), final_path.c_str());
-        }
-    }
-    else
-    {
-        SDL_RemovePath(temp_path.c_str());
     }
 }
 
 void LoadHistoryFromDisk()
 {
-    if (g_state.history_loaded)
+    if (g_state.storage_loaded)
         return;
 
-    g_state.history_loaded = true;
+    g_state.storage_loaded = true;
 
-    const std::string path = GetHistoryFilePath();
-    if (path.empty())
+    const std::string dir = GetStorageDirectory();
+    if (dir.empty())
         return;
 
+    const std::string path = dir + kStorageFileName;
     SDL_IOStream* stream = SDL_IOFromFile(path.c_str(), "rb");
-    if (!stream)
+    if (stream == nullptr)
     {
         SDL_ClearError();
         return;
     }
 
-    char magic[8]{};
+    char magic[4]{};
     uint32_t version = 0;
     uint64_t next_id = 1;
-    uint32_t count = 0;
+    uint32_t session_count = 0;
 
-    bool ok = ReadAll(stream, magic, sizeof(magic)) &&
-              std::memcmp(magic, kHistoryMagic, sizeof(kHistoryMagic)) == 0 &&
-              ReadAll(stream, &version, sizeof(version)) &&
-              version == kHistoryVersion &&
-              ReadAll(stream, &next_id, sizeof(next_id)) &&
-              ReadAll(stream, &count, sizeof(count)) &&
-              count <= kMaxStoredSessions;
+    bool ok =
+        ReadExact(stream, magic, sizeof(magic)) &&
+        std::memcmp(magic, kStorageMagic, sizeof(kStorageMagic)) == 0 &&
+        ReadExact(stream, &version, sizeof(version)) &&
+        version == kStorageVersion &&
+        ReadExact(stream, &next_id, sizeof(next_id)) &&
+        ReadExact(stream, &session_count, sizeof(session_count)) &&
+        session_count <= 2000u;
 
     std::vector<ChatSession> loaded;
     if (ok)
-        loaded.reserve(count);
+        loaded.reserve(session_count);
 
     uint64_t max_seen_id = 0;
 
-    for (uint32_t i = 0; i < count && ok; ++i)
+    for (uint32_t i = 0; ok && i < session_count; ++i)
     {
-        ChatSession s;
+        ChatSession session{};
         uint8_t custom = 0;
         uint32_t title_len = 0;
         uint32_t msg_count = 0;
 
-        ok = ok && ReadAll(stream, &s.id, sizeof(s.id));
-        ok = ok && ReadAll(stream, &custom, sizeof(custom));
-        ok = ok && ReadAll(stream, &title_len, sizeof(title_len));
-        ok = ok && (title_len <= kMaxStringBytes);
+        ok = ReadExact(stream, &session.id, sizeof(session.id)) &&
+             ReadExact(stream, &custom, sizeof(custom)) &&
+             ReadExact(stream, &title_len, sizeof(title_len)) &&
+             title_len <= 4096u;
 
-        if (ok)
-        {
-            s.custom_title = (custom != 0);
-            s.title.resize(title_len);
-            ok = ReadAll(stream, s.title.data(), title_len);
-        }
+        if (!ok)
+            break;
 
-        ok = ok && ReadAll(stream, &msg_count, sizeof(msg_count));
-        ok = ok && (msg_count <= kMaxMessagesPerSession);
+        session.custom_title = (custom != 0u);
+        session.title.resize(title_len);
+        ok = ReadExact(stream, session.title.data(), title_len) &&
+             ReadExact(stream, &msg_count, sizeof(msg_count)) &&
+             msg_count <= 10000u;
 
-        if (ok)
-            s.messages.reserve(msg_count);
+        if (!ok)
+            break;
 
-        for (uint32_t m = 0; m < msg_count && ok; ++m)
+        session.messages.reserve(msg_count);
+        for (uint32_t m = 0; m < msg_count; ++m)
         {
             uint32_t msg_len = 0;
-            ok = ok && ReadAll(stream, &msg_len, sizeof(msg_len));
-            ok = ok && (msg_len <= kMaxStringBytes);
-
-            if (ok)
+            if (!ReadExact(stream, &msg_len, sizeof(msg_len)) ||
+                msg_len > 2u * 1024u * 1024u)
             {
-                Rml::String msg(msg_len, '\0');
-                ok = ReadAll(stream, msg.data(), msg_len);
-                if (ok)
-                    s.messages.push_back(std::move(msg));
+                ok = false;
+                break;
             }
+
+            std::string msg(msg_len, '\0');
+            if (!ReadExact(stream, msg.data(), msg_len))
+            {
+                ok = false;
+                break;
+            }
+
+            session.messages.push_back(std::move(msg));
         }
 
-        if (ok && s.id != 0)
+        if (ok && session.id != 0)
         {
-            max_seen_id = std::max(max_seen_id, s.id);
-            loaded.push_back(std::move(s));
+            if (session.title.empty() && !session.messages.empty())
+                session.title = MakeAutoTitle(session.messages.front());
+
+            max_seen_id = std::max(max_seen_id, session.id);
+            loaded.push_back(std::move(session));
         }
     }
 
@@ -614,387 +688,542 @@ void LoadHistoryFromDisk()
     if (ok)
     {
         g_state.sessions = std::move(loaded);
-        g_state.next_chat_id = std::max(next_id, max_seen_id + 1);
+        g_state.next_session_id = std::max(next_id, max_seen_id + 1);
+        g_state.active_session_id = 0;
+        g_state.list_dirty = true;
     }
 }
 
 // -----------------------------------------------------------------------------
-// DOM binding & history rendering
+// Panel DOM binding & automatic font-family sync from home.rml
 // -----------------------------------------------------------------------------
 
-void ApplyInheritedFont()
+void SyncFontFamilyFromBaseDocument()
 {
-    if (g_state.panel && !g_state.inherited_font_family.empty())
-        g_state.panel->SetProperty("font-family", g_state.inherited_font_family);
+    if (g_state.font_synced || g_state.panel_doc == nullptr)
+        return;
+
+    Rml::Context* context = g_state.panel_doc->GetContext();
+    if (context == nullptr)
+        return;
+
+    const int doc_count = context->GetNumDocuments();
+    for (int i = 0; i < doc_count; ++i)
+    {
+        Rml::ElementDocument* doc = context->GetDocument(i);
+        if (doc == nullptr || doc == g_state.panel_doc)
+            continue;
+
+        Rml::Element* probes[] = {
+            doc->GetElementById("chat-area"),
+            doc->GetElementById("message-input"),
+            doc
+        };
+
+        for (Rml::Element* probe : probes)
+        {
+            if (probe == nullptr)
+                continue;
+
+            if (const Rml::Property* prop = probe->GetProperty("font-family"))
+            {
+                const Rml::String family = prop->ToString();
+                if (!family.empty())
+                {
+                    g_state.panel_doc->SetProperty("font-family", family);
+                    if (g_state.rename_input != nullptr)
+                        g_state.rename_input->SetProperty("font-family", family);
+                    g_state.font_synced = true;
+                    return;
+                }
+            }
+        }
+    }
 }
 
-void RebuildHistoryList();
-
-bool BindPanelDocument(Rml::Element* source)
+bool BindPanelDocument(Rml::ElementDocument* doc)
 {
-    if (!source)
-        return false;
-
-    Rml::ElementDocument* doc = source->GetOwnerDocument();
-    if (!doc)
+    if (doc == nullptr)
         return false;
 
     Rml::Element* panel = doc->GetElementById(kPanelElementId);
-    Rml::Element* history_scroll = doc->GetElementById(kHistoryScrollId);
-    Rml::Element* history_list = doc->GetElementById(kHistoryListId);
+    Rml::Element* scroll = doc->GetElementById(kHistoryScrollId);
+    Rml::Element* list = doc->GetElementById(kHistoryListId);
+    Rml::Element* vault = doc->GetElementById(kIconVaultId);
+    Rml::Element* actions = doc->GetElementById(kRowActionsId);
+    Rml::Element* btn_rename = doc->GetElementById(kActionRenameId);
+    Rml::Element* btn_delete = doc->GetElementById(kActionDeleteId);
     Rml::Element* rename_bar = doc->GetElementById(kRenameBarId);
-    Rml::Element* rename_input = doc->GetElementById(kRenameInputId);
-    Rml::Element* rename_save = doc->GetElementById(kRenameSaveId);
+    Rml::Element* rename_in = doc->GetElementById(kRenameInputId);
+    Rml::Element* rename_ok = doc->GetElementById(kRenameConfirmId);
     Rml::Element* rename_cancel = doc->GetElementById(kRenameCancelId);
 
-    if (!panel || !history_scroll || !history_list || !rename_bar ||
-        !rename_input || !rename_save || !rename_cancel)
+    if (panel == nullptr || scroll == nullptr || list == nullptr ||
+        vault == nullptr || actions == nullptr || btn_rename == nullptr ||
+        btn_delete == nullptr || rename_bar == nullptr ||
+        rename_in == nullptr || rename_in->GetTagName() != "input" ||
+        rename_ok == nullptr || rename_cancel == nullptr)
     {
         return false;
     }
 
-    g_state.document = doc;
-    g_state.panel = panel;
-    g_state.history_scroll = history_scroll;
-    g_state.history_list = history_list;
+    g_state.panel_doc = doc;
+    g_state.panel_el = panel;
+    g_state.history_scroll = scroll;
+    g_state.history_list = list;
+    g_state.icon_vault = vault;
+    g_state.row_actions = actions;
+    g_state.action_rename = btn_rename;
+    g_state.action_delete = btn_delete;
     g_state.rename_bar = rename_bar;
     g_state.rename_input =
-        rename_input->GetTagName() == "input"
-        ? static_cast<Rml::ElementFormControlInput*>(rename_input)
-        : nullptr;
-    g_state.rename_save = rename_save;
+        static_cast<Rml::ElementFormControlInput*>(rename_in);
+    g_state.rename_confirm = rename_ok;
     g_state.rename_cancel = rename_cancel;
 
-    ApplyInheritedFont();
+    SyncFontFamilyFromBaseDocument();
     HideNativeScrollbars(g_state.history_scroll);
-    LoadHistoryFromDisk();
-    RebuildHistoryList();
     return true;
 }
 
-Rml::ElementPtr CreateIconElement(
-    Rml::ElementDocument* doc,
-    const char* class_name)
+// -----------------------------------------------------------------------------
+// Session management & history DOM rendering
+// -----------------------------------------------------------------------------
+
+ChatSession* FindSessionById(uint64_t id)
 {
-    Rml::ElementPtr el = doc->CreateElement("div");
-    if (el)
-        el->SetClass(class_name, true);
-    return el;
+    if (id == 0)
+        return nullptr;
+
+    for (ChatSession& session : g_state.sessions)
+    {
+        if (session.id == id)
+            return &session;
+    }
+    return nullptr;
+}
+
+Rml::Element* FindRowElement(uint64_t session_id)
+{
+    for (const RowBinding& binding : g_state.row_bindings)
+    {
+        if (binding.session_id == session_id)
+            return binding.element;
+    }
+    return nullptr;
+}
+
+uint64_t FindSessionAtPoint(float x, float y)
+{
+    if (g_state.history_scroll == nullptr ||
+        !IsPointInsideElement(g_state.history_scroll, x, y, 0.0f))
+    {
+        return 0;
+    }
+
+    const Rml::Vector2f point{x, y};
+    for (const RowBinding& binding : g_state.row_bindings)
+    {
+        if (binding.element != nullptr &&
+            binding.element->IsPointWithinElement(point))
+        {
+            return binding.session_id;
+        }
+    }
+    return 0;
+}
+
+void ParkRowActionsInVault()
+{
+    if (g_state.row_actions == nullptr || g_state.icon_vault == nullptr)
+        return;
+
+    Rml::Element* parent = g_state.row_actions->GetParentNode();
+    if (parent != nullptr && parent != g_state.icon_vault)
+    {
+        Rml::ElementPtr detached = parent->RemoveChild(g_state.row_actions);
+        if (detached != nullptr)
+            g_state.icon_vault->AppendChild(std::move(detached));
+    }
+}
+
+void HideRowActions()
+{
+    if (g_state.action_session_id != 0)
+    {
+        if (Rml::Element* row = FindRowElement(g_state.action_session_id))
+            row->SetClass("actions-open", false);
+        g_state.action_session_id = 0;
+    }
+
+    ParkRowActionsInVault();
+
+    if (g_state.panel_doc != nullptr)
+    {
+        g_state.panel_doc->UpdateDocument();
+        HideNativeScrollbars(g_state.history_scroll);
+    }
+}
+
+void OpenRowActions(uint64_t session_id)
+{
+    if (session_id == 0 ||
+        g_state.panel_doc == nullptr ||
+        g_state.row_actions == nullptr)
+    {
+        return;
+    }
+
+    if (g_state.rename_active)
+        CancelRename(true);
+
+    if (g_state.action_session_id != 0 &&
+        g_state.action_session_id != session_id)
+    {
+        if (Rml::Element* prev = FindRowElement(g_state.action_session_id))
+            prev->SetClass("actions-open", false);
+    }
+
+    Rml::Element* row = FindRowElement(session_id);
+    if (row == nullptr)
+    {
+        HideRowActions();
+        return;
+    }
+
+    Rml::Element* current_parent = g_state.row_actions->GetParentNode();
+    if (current_parent != row && current_parent != nullptr)
+    {
+        Rml::ElementPtr detached = current_parent->RemoveChild(g_state.row_actions);
+        if (detached != nullptr)
+            row->AppendChild(std::move(detached));
+    }
+
+    row->SetClass("actions-open", true);
+    g_state.action_session_id = session_id;
+    g_state.suppress_click_until_ms = SDL_GetTicks() + kClickSuppressMs;
+
+    g_state.panel_doc->UpdateDocument();
+    HideNativeScrollbars(g_state.history_scroll);
+}
+
+void BeginRename(uint64_t session_id)
+{
+    ChatSession* session = FindSessionById(session_id);
+    if (session == nullptr ||
+        g_state.panel_doc == nullptr ||
+        g_state.rename_bar == nullptr ||
+        g_state.rename_input == nullptr)
+    {
+        return;
+    }
+
+    HideRowActions();
+    SyncFontFamilyFromBaseDocument();
+
+    g_state.rename_active = true;
+    g_state.rename_session_id = session_id;
+    g_state.rename_bar->SetClass("hidden", false);
+
+    if (SDL_Window* window = SDL_GetKeyboardFocus())
+        SDL_ClearComposition(window);
+
+    g_state.rename_input->SetValue(session->title);
+    g_state.panel_doc->UpdateDocument();
+
+    if (Rml::Context* context = g_state.panel_doc->GetContext())
+    {
+        if (context->GetFocusElement() == g_state.rename_input)
+            g_state.rename_input->Blur();
+    }
+
+    g_state.rename_input->Focus();
+    const int end_pos = static_cast<int>(session->title.size());
+    g_state.rename_input->SetSelectionRange(end_pos, end_pos);
+    g_state.suppress_click_until_ms = SDL_GetTicks() + kClickSuppressMs;
+}
+
+void CancelRename(bool dismiss_keyboard)
+{
+    if (!g_state.rename_active)
+        return;
+
+    g_state.rename_active = false;
+    g_state.rename_session_id = 0;
+
+    if (g_state.rename_bar != nullptr)
+        g_state.rename_bar->SetClass("hidden", true);
+
+    if (dismiss_keyboard)
+        DismissRenameKeyboard();
+
+    if (g_state.panel_doc != nullptr)
+        g_state.panel_doc->UpdateDocument();
+}
+
+void CommitRename()
+{
+    if (!g_state.rename_active || g_state.rename_input == nullptr)
+        return;
+
+    const uint64_t target_id = g_state.rename_session_id;
+    const Rml::String raw_value = g_state.rename_input->GetValue();
+    const std::string new_title =
+        TrimWhitespace(std::string_view(raw_value.c_str(), raw_value.size()));
+
+    if (!new_title.empty())
+    {
+        if (ChatSession* session = FindSessionById(target_id))
+        {
+            session->title = new_title;
+            session->custom_title = true;
+            SaveHistoryToDisk();
+            g_state.list_dirty = true;
+        }
+    }
+
+    CancelRename(true);
+    RebuildHistoryList();
+    g_state.suppress_click_until_ms = SDL_GetTicks() + kClickSuppressMs;
+}
+
+void DeleteSession(uint64_t session_id)
+{
+    if (session_id == 0)
+        return;
+
+    HideRowActions();
+    if (g_state.rename_active && g_state.rename_session_id == session_id)
+        CancelRename(true);
+
+    const size_t before = g_state.sessions.size();
+    std::erase_if(
+        g_state.sessions,
+        [session_id](const ChatSession& s) { return s.id == session_id; });
+
+    if (g_state.sessions.size() == before)
+        return;
+
+    if (g_state.active_session_id == session_id)
+    {
+        g_state.active_session_id = 0;
+        UltronChat_LoadMessages(nullptr, 0);
+    }
+
+    SaveHistoryToDisk();
+    g_state.list_dirty = true;
+    RebuildHistoryList();
+    g_state.suppress_click_until_ms = SDL_GetTicks() + kClickSuppressMs;
+}
+
+void OpenSession(uint64_t session_id)
+{
+    ChatSession* session = FindSessionById(session_id);
+    if (session == nullptr)
+        return;
+
+    HideRowActions();
+    if (g_state.rename_active)
+        CancelRename(true);
+
+    g_state.active_session_id = session->id;
+
+    std::vector<const char*> ptrs;
+    ptrs.reserve(session->messages.size());
+    for (const std::string& msg : session->messages)
+        ptrs.push_back(msg.c_str());
+
+    UltronChat_LoadMessages(
+        ptrs.empty() ? nullptr : ptrs.data(),
+        ptrs.size());
+
+    for (const RowBinding& binding : g_state.row_bindings)
+    {
+        if (binding.element != nullptr)
+            binding.element->SetClass("active", binding.session_id == session->id);
+    }
+
+    RequestClose();
 }
 
 void RebuildHistoryList()
 {
-    if (!g_state.document || !g_state.history_list)
+    if (g_state.panel_doc == nullptr || g_state.history_list == nullptr)
         return;
 
+    SyncFontFamilyFromBaseDocument();
+
     const float saved_scroll =
-        g_state.history_scroll ? g_state.history_scroll->GetScrollTop() : 0.0f;
+        g_state.history_scroll != nullptr
+        ? g_state.history_scroll->GetScrollTop()
+        : 0.0f;
+
+    const uint64_t keep_actions_id = g_state.action_session_id;
+
+    // Detach pre-parsed inline SVG actions into vault BEFORE clearing rows.
+    ParkRowActionsInVault();
 
     while (g_state.history_list->GetNumChildren(false) > 0)
     {
-        g_state.history_list->RemoveChild(g_state.history_list->GetChild(0));
+        g_state.history_list->RemoveChild(
+            g_state.history_list->GetChild(0));
     }
+    g_state.row_bindings.clear();
+
+    Rml::Element* actions_target_row = nullptr;
 
     for (const ChatSession& session : g_state.sessions)
     {
-        Rml::ElementPtr row = g_state.document->CreateElement("div");
-        if (!row)
+        Rml::ElementPtr row = g_state.panel_doc->CreateElement("div");
+        if (row == nullptr)
             continue;
 
         row->SetClass("history-item", true);
-        row->SetAttribute("data-chat-id", std::to_string(session.id));
-
-        if (session.id == g_state.active_chat_id)
+        if (session.id == g_state.active_session_id)
             row->SetClass("active", true);
 
-        if (session.id == g_state.action_chat_id)
-            row->SetClass("editing-actions", true);
-
-        // Title label
-        if (Rml::ElementPtr title_div = g_state.document->CreateElement("div"))
+        Rml::ElementPtr title_div = g_state.panel_doc->CreateElement("div");
+        if (title_div != nullptr)
         {
             title_div->SetClass("history-title", true);
-            const Rml::String display_title = FormatDisplayTitle(session.title);
             if (Rml::ElementPtr text_node =
-                    g_state.document->CreateTextNode(display_title))
+                    g_state.panel_doc->CreateTextNode(session.title))
             {
                 title_div->AppendChild(std::move(text_node));
             }
             row->AppendChild(std::move(title_div));
         }
 
-        // Long-press action buttons (symbols only, no text)
-        if (Rml::ElementPtr actions = g_state.document->CreateElement("div"))
+        Rml::Element* appended =
+            g_state.history_list->AppendChild(std::move(row));
+
+        if (appended != nullptr)
         {
-            actions->SetClass("history-actions", true);
-
-            // Rename (Pencil symbol)
-            if (Rml::ElementPtr rename_btn = g_state.document->CreateElement("div"))
-            {
-                rename_btn->SetClass("history-action-btn", true);
-                rename_btn->SetClass("history-rename-btn", true);
-
-                if (Rml::ElementPtr icon = CreateIconElement(g_state.document, "icon-pencil"))
-                {
-                    if (auto cap = CreateIconElement(g_state.document, "icon-pencil-cap"))
-                        icon->AppendChild(std::move(cap));
-                    if (auto body = CreateIconElement(g_state.document, "icon-pencil-body"))
-                        icon->AppendChild(std::move(body));
-                    if (auto tip = CreateIconElement(g_state.document, "icon-pencil-tip"))
-                        icon->AppendChild(std::move(tip));
-                    rename_btn->AppendChild(std::move(icon));
-                }
-
-                actions->AppendChild(std::move(rename_btn));
-            }
-
-            // Delete (Dustbin symbol)
-            if (Rml::ElementPtr delete_btn = g_state.document->CreateElement("div"))
-            {
-                delete_btn->SetClass("history-action-btn", true);
-                delete_btn->SetClass("history-delete-btn", true);
-
-                if (Rml::ElementPtr icon = CreateIconElement(g_state.document, "icon-trash"))
-                {
-                    if (auto h = CreateIconElement(g_state.document, "icon-trash-handle"))
-                        icon->AppendChild(std::move(h));
-                    if (auto l = CreateIconElement(g_state.document, "icon-trash-lid"))
-                        icon->AppendChild(std::move(l));
-                    if (auto b = CreateIconElement(g_state.document, "icon-trash-body"))
-                        icon->AppendChild(std::move(b));
-                    if (auto bl = CreateIconElement(g_state.document, "icon-trash-bar-l"))
-                        icon->AppendChild(std::move(bl));
-                    if (auto br = CreateIconElement(g_state.document, "icon-trash-bar-r"))
-                        icon->AppendChild(std::move(br));
-                    delete_btn->AppendChild(std::move(icon));
-                }
-
-                actions->AppendChild(std::move(delete_btn));
-            }
-
-            row->AppendChild(std::move(actions));
+            g_state.row_bindings.push_back(RowBinding{session.id, appended});
+            if (session.id == keep_actions_id)
+                actions_target_row = appended;
         }
-
-        g_state.history_list->AppendChild(std::move(row));
     }
 
-    g_state.document->UpdateDocument();
+    if (actions_target_row != nullptr && g_state.row_actions != nullptr)
+    {
+        if (Rml::Element* parent = g_state.row_actions->GetParentNode())
+        {
+            Rml::ElementPtr detached = parent->RemoveChild(g_state.row_actions);
+            if (detached != nullptr)
+            {
+                actions_target_row->AppendChild(std::move(detached));
+                actions_target_row->SetClass("actions-open", true);
+            }
+        }
+    }
+    else
+    {
+        g_state.action_session_id = 0;
+    }
+
+    g_state.list_dirty = false;
+    g_state.panel_doc->UpdateDocument();
     HideNativeScrollbars(g_state.history_scroll);
 
-    if (g_state.history_scroll)
+    if (g_state.history_scroll != nullptr)
     {
         const float clamped = std::clamp(saved_scroll, 0.0f, GetMaxHistoryScroll());
         g_state.history_scroll->SetScrollTop(clamped);
     }
 }
 
-void UpdateRowClassesInPlace()
+// -----------------------------------------------------------------------------
+// Callbacks invoked by home.cpp
+// -----------------------------------------------------------------------------
+
+void OnChatMessagesChanged(const char* const* messages, size_t count)
 {
-    if (!g_state.history_list)
+    LoadHistoryFromDisk();
+
+    if (messages == nullptr || count == 0)
         return;
 
-    const int count = g_state.history_list->GetNumChildren(false);
-    for (int i = 0; i < count; ++i)
+    std::vector<std::string> copied;
+    copied.reserve(count);
+    for (size_t i = 0; i < count; ++i)
     {
-        Rml::Element* row = g_state.history_list->GetChild(i);
-        if (!row || !row->IsClassSet("history-item"))
-            continue;
-
-        const uint64_t id = static_cast<uint64_t>(
-            std::strtoull(
-                row->GetAttribute<Rml::String>("data-chat-id", "0").c_str(),
-                nullptr,
-                10));
-
-        row->SetClass("active", id != 0 && id == g_state.active_chat_id);
-        row->SetClass("editing-actions", id != 0 && id == g_state.action_chat_id);
+        if (messages[i] != nullptr && messages[i][0] != '\0')
+            copied.emplace_back(messages[i]);
     }
-}
 
-void ClearActionButtons()
-{
-    if (g_state.action_chat_id != 0)
+    if (copied.empty())
+        return;
+
+    size_t existing_index = g_state.sessions.size();
+    if (g_state.active_session_id != 0)
     {
-        g_state.action_chat_id = 0;
-        UpdateRowClassesInPlace();
-    }
-}
-
-ChatSession* FindSessionById(uint64_t id)
-{
-    for (ChatSession& s : g_state.sessions)
-    {
-        if (s.id == id)
-            return &s;
-    }
-    return nullptr;
-}
-
-uint64_t GetRowChatId(Rml::Element* row)
-{
-    if (!row)
-        return 0;
-
-    return static_cast<uint64_t>(
-        std::strtoull(
-            row->GetAttribute<Rml::String>("data-chat-id", "0").c_str(),
-            nullptr,
-            10));
-}
-
-Rml::Element* FindHistoryRowAtPoint(float x, float y)
-{
-    if (!g_state.history_list || !g_state.history_scroll)
-        return nullptr;
-
-    if (!IsPointInsideElement(g_state.history_scroll, x, y, 0.0f))
-        return nullptr;
-
-    const int count = g_state.history_list->GetNumChildren(false);
-    for (int i = 0; i < count; ++i)
-    {
-        Rml::Element* row = g_state.history_list->GetChild(i);
-        if (row && row->IsClassSet("history-item") &&
-            IsPointInsideElement(row, x, y, 0.0f))
+        for (size_t i = 0; i < g_state.sessions.size(); ++i)
         {
-            return row;
-        }
-    }
-
-    return nullptr;
-}
-
-Rml::Element* FindActionButtonInRow(Rml::Element* row, const char* class_name)
-{
-    if (!row)
-        return nullptr;
-
-    const int count = row->GetNumChildren(false);
-    for (int i = 0; i < count; ++i)
-    {
-        Rml::Element* child = row->GetChild(i);
-        if (child && child->IsClassSet("history-actions"))
-        {
-            const int btn_count = child->GetNumChildren(false);
-            for (int b = 0; b < btn_count; ++b)
+            if (g_state.sessions[i].id == g_state.active_session_id)
             {
-                Rml::Element* btn = child->GetChild(b);
-                if (btn && btn->IsClassSet(class_name))
-                    return btn;
+                existing_index = i;
+                break;
             }
         }
     }
 
-    return nullptr;
-}
-
-// -----------------------------------------------------------------------------
-// Rename bar lifecycle (upper half of panel)
-// -----------------------------------------------------------------------------
-
-void CloseRenameBar(bool dismiss_keyboard)
-{
-    g_state.rename_open = false;
-    g_state.renaming_chat_id = 0;
-
-    if (g_state.rename_bar)
-        g_state.rename_bar->SetClass("visible", false);
-
-    if (dismiss_keyboard)
-        DismissPanelKeyboard();
-}
-
-void OpenRenameBarForChat(uint64_t chat_id)
-{
-    ChatSession* session = FindSessionById(chat_id);
-    if (!session || !g_state.rename_bar || !g_state.rename_input)
-        return;
-
-    ClearActionButtons();
-    g_state.renaming_chat_id = chat_id;
-    g_state.rename_open = true;
-
-    g_state.rename_bar->SetClass("visible", true);
-    g_state.rename_input->SetValue(session->title);
-
-    if (g_state.document)
-        g_state.document->UpdateDocument();
-
-    if (SDL_Window* window = SDL_GetKeyboardFocus())
-        SDL_ClearComposition(window);
-
-    g_state.rename_input->Focus();
-}
-
-void CommitRename()
-{
-    if (!g_state.rename_open || !g_state.rename_input)
-        return;
-
-    const uint64_t chat_id = g_state.renaming_chat_id;
-    const Rml::String new_title = TrimSpaces(g_state.rename_input->GetValue());
-
-    CloseRenameBar(true);
-
-    if (ChatSession* session = FindSessionById(chat_id))
+    if (existing_index < g_state.sessions.size())
     {
-        if (!new_title.empty())
-        {
-            session->title = new_title;
-            session->custom_title = true;
-            SaveHistoryToDisk();
-            RebuildHistoryList();
-        }
+        ChatSession session = std::move(g_state.sessions[existing_index]);
+        g_state.sessions.erase(
+            g_state.sessions.begin() + static_cast<std::ptrdiff_t>(existing_index));
+
+        session.messages = std::move(copied);
+        if (!session.custom_title)
+            session.title = MakeAutoTitle(session.messages.front());
+
+        g_state.sessions.insert(g_state.sessions.begin(), std::move(session));
     }
-}
-
-void DeleteChatById(uint64_t chat_id)
-{
-    const bool was_active = (chat_id != 0 && chat_id == g_state.active_chat_id);
-
-    if (g_state.renaming_chat_id == chat_id)
-        CloseRenameBar(true);
-
-    if (g_state.action_chat_id == chat_id)
-        g_state.action_chat_id = 0;
-
-    std::erase_if(
-        g_state.sessions,
-        [chat_id](const ChatSession& s) { return s.id == chat_id; });
-
-    if (was_active)
+    else
     {
-        g_state.active_chat_id = 0;
-        if (UltronChat_LoadConversation)
-            UltronChat_LoadConversation({});
+        ChatSession session{};
+        session.id = g_state.next_session_id++;
+        session.title = MakeAutoTitle(copied.front());
+        session.custom_title = false;
+        session.messages = std::move(copied);
+
+        g_state.active_session_id = session.id;
+        g_state.sessions.insert(g_state.sessions.begin(), std::move(session));
     }
 
     SaveHistoryToDisk();
-    RebuildHistoryList();
+    g_state.list_dirty = true;
+
+    if (g_state.phase == PanelPhase::Open)
+        RebuildHistoryList();
 }
 
-bool RequestClose();
-
-void SelectChatById(uint64_t chat_id)
+void OnNewChatRequested()
 {
-    ChatSession* session = FindSessionById(chat_id);
-    if (!session)
-        return;
+    LoadHistoryFromDisk();
 
-    ClearActionButtons();
-    CloseRenameBar(true);
+    // Keep previous session saved in history; next sent message starts a new entry.
+    g_state.active_session_id = 0;
+    g_state.list_dirty = true;
 
-    g_state.active_chat_id = session->id;
-    UpdateRowClassesInPlace();
+    if (g_state.phase == PanelPhase::Open)
+        RebuildHistoryList();
+}
 
-    if (UltronChat_LoadConversation)
-        UltronChat_LoadConversation(session->messages);
-
-    RequestClose();
+void EnsureHistoryCallbacksBound()
+{
+    if (!g_state.callbacks_bound)
+    {
+        UltronChat_SetHistoryCallbacks(
+            &OnChatMessagesChanged,
+            &OnNewChatRequested);
+        g_state.callbacks_bound = true;
+    }
 }
 
 // -----------------------------------------------------------------------------
-// Slide panel overlay lifecycle
+// Panel open / close lifecycle
 // -----------------------------------------------------------------------------
 
 void SyncExternalHide()
@@ -1003,27 +1232,33 @@ void SyncExternalHide()
         g_state.phase != PanelPhase::Hidden &&
         !Ultron_IsOverlayElementActive(kPanelElementId))
     {
-        CloseRenameBar(false);
-        ClearActionButtons();
-        StopHistoryMomentum();
+        if (g_state.rename_active)
+            CancelRename(false);
+        HideRowActions();
+
         g_state.phase = PanelPhase::Hidden;
         g_state.using_overlay = false;
         g_state.open_wait_frames = 0;
         g_state.close_start_ms = 0;
+        g_state.momentum_active = false;
+        g_state.momentum_velocity = 0.0f;
     }
 }
 
 void FinishClose()
 {
-    CloseRenameBar(true);
-    ClearActionButtons();
-    StopHistoryMomentum();
-
     const bool was_overlay = g_state.using_overlay;
+
+    if (g_state.rename_active)
+        CancelRename(true);
+    HideRowActions();
+
     g_state.phase = PanelPhase::Hidden;
     g_state.using_overlay = false;
     g_state.open_wait_frames = 0;
     g_state.close_start_ms = 0;
+    g_state.momentum_active = false;
+    g_state.momentum_velocity = 0.0f;
 
     if (was_overlay)
         Ultron_HideOverlayByElement(kPanelElementId);
@@ -1032,11 +1267,16 @@ void FinishClose()
 bool RequestOpen()
 {
     SyncExternalHide();
+    LoadHistoryFromDisk();
 
+    // Re-open smoothly if user swiped right while the panel was still closing.
     if (g_state.phase == PanelPhase::Closing)
     {
         if (Ultron_SetElementClass(kPanelElementId, kClosedClass, false))
         {
+            if (g_state.list_dirty)
+                RebuildHistoryList();
+
             g_state.phase = PanelPhase::Open;
             g_state.close_start_ms = 0;
             g_state.suppress_click_until_ms = SDL_GetTicks() + kClickSuppressMs;
@@ -1048,25 +1288,30 @@ bool RequestOpen()
     if (g_state.phase != PanelPhase::Hidden)
         return false;
 
+    // Do not open if another overlay is already active.
     if (Ultron_IsOverlayActive(nullptr))
         return false;
 
     if (Ultron_ShowOverlayByElement(kPanelElementId))
     {
         Ultron_SetElementClass(kPanelElementId, kClosedClass, true);
+
+        if (g_state.list_dirty)
+            RebuildHistoryList();
+
         g_state.using_overlay = true;
         g_state.phase = PanelPhase::OpeningWaitFrame;
         g_state.open_wait_frames = 1;
         g_state.close_start_ms = 0;
         g_state.suppress_click_until_ms = SDL_GetTicks() + kClickSuppressMs;
-
-        ApplyInheritedFont();
-        HideNativeScrollbars(g_state.history_scroll);
         return true;
     }
 
     if (Ultron_SetElementClass(kPanelElementId, kClosedClass, false))
     {
+        if (g_state.list_dirty)
+            RebuildHistoryList();
+
         g_state.using_overlay = false;
         g_state.phase = PanelPhase::Open;
         g_state.close_start_ms = 0;
@@ -1084,9 +1329,12 @@ bool RequestClose()
     if (g_state.using_overlay && !Ultron_IsTopOverlayElement(kPanelElementId))
         return false;
 
-    CloseRenameBar(true);
-    ClearActionButtons();
-    StopHistoryMomentum();
+    if (g_state.rename_active)
+        CancelRename(true);
+    HideRowActions();
+
+    g_state.momentum_active = false;
+    g_state.momentum_velocity = 0.0f;
 
     if (g_state.phase == PanelPhase::OpeningWaitFrame)
     {
@@ -1112,8 +1360,15 @@ bool RequestClose()
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// Horizontal swipe evaluation
+// -----------------------------------------------------------------------------
+
 bool TryEvaluateSwipe(float current_x, float current_y, bool is_release)
 {
+    if (g_state.rename_active)
+        return false;
+
     const float dx = current_x - g_state.start_x;
     const float dy = current_y - g_state.start_y;
     const float abs_dx = std::abs(dx);
@@ -1123,6 +1378,8 @@ bool TryEvaluateSwipe(float current_x, float current_y, bool is_release)
         abs_dy >= kVerticalCancelY &&
         abs_dy > abs_dx * kHorizontalDominance)
     {
+        if (g_state.phase == PanelPhase::Hidden)
+            g_state.ResetGesture();
         return false;
     }
 
@@ -1169,7 +1426,7 @@ bool TryEvaluateSwipe(float current_x, float current_y, bool is_release)
 }
 
 // -----------------------------------------------------------------------------
-// SDL event handler (touch swipe + history scroll + long-press + rename keys)
+// SDL input handler (priority 100 — runs before home.cpp and RmlUi)
 // -----------------------------------------------------------------------------
 
 bool OnSDLEvent(const SDL_Event* event, void*)
@@ -1189,32 +1446,38 @@ bool OnSDLEvent(const SDL_Event* event, void*)
 
         case SDL_EVENT_KEY_DOWN:
         {
-            if (g_state.rename_open && !event->key.repeat)
+            if (g_state.phase == PanelPhase::Hidden)
+                return false;
+
+            const bool is_top =
+                !g_state.using_overlay || Ultron_IsTopOverlayElement(kPanelElementId);
+
+            if (!is_top)
+                return false;
+
+            if (g_state.rename_active &&
+                (event->key.key == SDLK_RETURN ||
+                 event->key.key == SDLK_KP_ENTER) &&
+                !event->key.repeat)
             {
-                if (event->key.key == SDLK_RETURN ||
-                    event->key.key == SDLK_KP_ENTER)
-                {
-                    CommitRename();
-                    return true;
-                }
-                if (event->key.key == SDLK_ESCAPE ||
-                    event->key.key == SDLK_AC_BACK)
-                {
-                    CloseRenameBar(true);
-                    return true;
-                }
+                CommitRename();
+                return true;
             }
 
-            if (event->key.key == SDLK_AC_BACK &&
-                !event->key.repeat &&
-                g_state.phase != PanelPhase::Hidden &&
-                (!g_state.using_overlay || Ultron_IsTopOverlayElement(kPanelElementId)))
+            if (event->key.key == SDLK_AC_BACK && !event->key.repeat)
             {
-                if (g_state.action_chat_id != 0)
+                if (g_state.rename_active)
                 {
-                    ClearActionButtons();
+                    CancelRename(true);
                     return true;
                 }
+
+                if (g_state.action_session_id != 0)
+                {
+                    HideRowActions();
+                    return true;
+                }
+
                 if (g_state.phase == PanelPhase::Open ||
                     g_state.phase == PanelPhase::OpeningWaitFrame)
                 {
@@ -1222,6 +1485,7 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                 }
                 return true;
             }
+
             return false;
         }
 
@@ -1240,192 +1504,192 @@ bool OnSDLEvent(const SDL_Event* event, void*)
             {
                 g_state.multi_touch_blocked = true;
                 g_state.ResetGesture();
-                return false;
+                return g_state.phase != PanelPhase::Hidden;
             }
 
             if (g_state.multi_touch_blocked)
-                return false;
+                return g_state.phase != PanelPhase::Hidden;
 
-            const Uint64 now = SDL_GetTicks();
+            const Uint64 now_ms = SDL_GetTicks();
             g_state.tracked_finger = key;
             g_state.tracking = true;
             g_state.triggered = false;
             g_state.is_scrolling_history = false;
             g_state.touch_moved = false;
             g_state.caught_momentum = false;
-            g_state.pressed_chat_id = 0;
-            g_state.long_press_pending = false;
-            g_state.long_press_triggered = false;
-            g_state.long_press_chat_id = 0;
-            g_state.velocity_sample_count = 0;
+            g_state.lp_pending = false;
+            g_state.lp_triggered = false;
+            g_state.lp_session_id = 0;
             g_state.start_x = event->tfinger.x;
             g_state.start_y = event->tfinger.y;
-            g_state.start_ms = now;
-            g_state.last_motion_ms = now;
-            g_state.touch_mode = PanelTouchMode::SwipeOrBackdrop;
+            g_state.start_ms = now_ms;
+            g_state.last_motion_ms = now_ms;
+            g_state.velocity_sample_count = 0;
 
-            // When panel is open, capture panel-internal targets cleanly.
-            if (g_state.phase == PanelPhase::Open &&
-                g_state.document &&
-                (!g_state.using_overlay || Ultron_IsTopOverlayElement(kPanelElementId)))
+            // Hidden / animating-out: observe passively so home.cpp works normally.
+            if (g_state.phase != PanelPhase::Open)
             {
-                Rml::Context* context = g_state.document->GetContext();
-                if (context)
+                g_state.touch_mode = PanelTouchMode::SwipeOnly;
+                return false;
+            }
+
+            Rml::Context* context =
+                g_state.panel_doc != nullptr
+                ? g_state.panel_doc->GetContext()
+                : nullptr;
+
+            if (context == nullptr)
+            {
+                g_state.touch_mode = PanelTouchMode::SwipeOnly;
+                return true;
+            }
+
+            const Rml::Vector2i dims = context->GetDimensions();
+            const float px = event->tfinger.x * static_cast<float>(dims.x);
+            const float py = event->tfinger.y * static_cast<float>(dims.y);
+            const float dp_ratio = GetDpRatio();
+            const float btn_pad = 8.0f * dp_ratio;
+
+            g_state.start_px_x = px;
+            g_state.start_px_y = py;
+
+            // 1. Rename mode active in top half of panel
+            if (g_state.rename_active)
+            {
+                if (IsPointInsideElement(g_state.rename_confirm, px, py, btn_pad))
                 {
-                    const Rml::Vector2i dims = context->GetDimensions();
-                    const float px = event->tfinger.x * static_cast<float>(dims.x);
-                    const float py = event->tfinger.y * static_cast<float>(dims.y);
-                    g_state.start_px_x = px;
-                    g_state.start_px_y = py;
+                    g_state.touch_mode = PanelTouchMode::RenameConfirm;
+                }
+                else if (IsPointInsideElement(g_state.rename_cancel, px, py, btn_pad))
+                {
+                    g_state.touch_mode = PanelTouchMode::RenameCancel;
+                }
+                else if (IsPointInsideElement(g_state.rename_input, px, py, 4.0f * dp_ratio))
+                {
+                    g_state.touch_mode = PanelTouchMode::RenameInput;
+                }
+                else
+                {
+                    g_state.touch_mode = PanelTouchMode::RenameGuard;
+                }
+                return true;
+            }
 
-                    const float btn_pad = 6.0f * GetDpRatio();
-
-                    // Priority 1: Rename bar controls (when active)
-                    if (g_state.rename_open)
-                    {
-                        if (IsPointInsideElement(g_state.rename_save, px, py, btn_pad))
-                        {
-                            g_state.touch_mode = PanelTouchMode::RenameSave;
-                            return true;
-                        }
-                        if (IsPointInsideElement(g_state.rename_cancel, px, py, btn_pad))
-                        {
-                            g_state.touch_mode = PanelTouchMode::RenameCancel;
-                            return true;
-                        }
-                        if (IsPointInsideElement(g_state.rename_input, px, py, btn_pad))
-                        {
-                            g_state.touch_mode = PanelTouchMode::RenameInput;
-                            return true;
-                        }
-                    }
-
-                    // Priority 2: Bottom-half history scroll container
-                    if (IsPointInsideElement(g_state.history_scroll, px, py, 0.0f))
-                    {
-                        Rml::Element* row = FindHistoryRowAtPoint(px, py);
-                        const uint64_t row_id = GetRowChatId(row);
-
-                        // Check active Rename / Delete symbol buttons first
-                        if (row && row_id != 0 && row_id == g_state.action_chat_id)
-                        {
-                            Rml::Element* r_btn =
-                                FindActionButtonInRow(row, "history-rename-btn");
-                            Rml::Element* d_btn =
-                                FindActionButtonInRow(row, "history-delete-btn");
-
-                            if (IsPointInsideElement(r_btn, px, py, btn_pad))
-                            {
-                                g_state.touch_mode = PanelTouchMode::RenameButton;
-                                g_state.pressed_chat_id = row_id;
-                                return true;
-                            }
-                            if (IsPointInsideElement(d_btn, px, py, btn_pad))
-                            {
-                                g_state.touch_mode = PanelTouchMode::DeleteButton;
-                                g_state.pressed_chat_id = row_id;
-                                return true;
-                            }
-                        }
-
-                        const bool was_gliding =
-                            g_state.momentum_active &&
-                            std::fabs(g_state.momentum_velocity) > 80.0f * GetDpRatio();
-
-                        StopHistoryMomentum();
-
-                        g_state.touch_mode = PanelTouchMode::HistoryList;
-                        g_state.caught_momentum = was_gliding;
-                        g_state.pressed_chat_id = row_id;
-                        g_state.start_scroll_top =
-                            g_state.history_scroll
-                            ? g_state.history_scroll->GetScrollTop()
-                            : 0.0f;
-                        PushVelocitySample(now, py);
-
-                        if (row_id != 0 && !was_gliding && !g_state.rename_open)
-                        {
-                            g_state.long_press_pending = true;
-                            g_state.long_press_start_ms = now;
-                            g_state.long_press_chat_id = row_id;
-                        }
-
-                        return true;
-                    }
-
-                    // Priority 3: Consume touches inside panel so RmlUi never leaks
-                    // stray clicks while panel is open.
+            // 2. Visible Rename / Delete SVG buttons on the long-pressed row
+            if (g_state.action_session_id != 0)
+            {
+                if (IsPointInsideElement(g_state.action_rename, px, py, btn_pad))
+                {
+                    g_state.touch_mode = PanelTouchMode::ActionRename;
+                    return true;
+                }
+                if (IsPointInsideElement(g_state.action_delete, px, py, btn_pad))
+                {
+                    g_state.touch_mode = PanelTouchMode::ActionDelete;
                     return true;
                 }
             }
 
-            // Panel is hidden: observe touch without blocking home.cpp.
-            return false;
+            // 3. Touch inside #history-scroll (bottom 50% of panel)
+            if (IsPointInsideElement(g_state.history_scroll, px, py, 0.0f))
+            {
+                const bool was_gliding =
+                    g_state.momentum_active &&
+                    std::fabs(g_state.momentum_velocity) > 80.0f * dp_ratio;
+
+                g_state.momentum_active = false;
+                g_state.momentum_velocity = 0.0f;
+
+                g_state.touch_mode = PanelTouchMode::HistoryList;
+                g_state.caught_momentum = was_gliding;
+                g_state.start_scroll_top = g_state.history_scroll->GetScrollTop();
+                PushVelocitySample(now_ms, py);
+
+                if (!was_gliding && g_state.action_session_id == 0)
+                {
+                    const uint64_t hit_id = FindSessionAtPoint(px, py);
+                    if (hit_id != 0)
+                    {
+                        g_state.lp_pending = true;
+                        g_state.lp_session_id = hit_id;
+                        g_state.lp_start_ms = now_ms;
+                    }
+                }
+
+                return true;
+            }
+
+            // 4. Top 50% of panel or right backdrop
+            g_state.touch_mode = PanelTouchMode::SwipeOnly;
+            return true;
         }
 
         case SDL_EVENT_FINGER_MOTION:
         {
-            if (!g_state.tracking || g_state.multi_touch_blocked)
-                return g_state.phase == PanelPhase::Open;
-
             const FingerKey key{event->tfinger.touchID, event->tfinger.fingerID};
-            if (key != g_state.tracked_finger)
-                return false;
 
-            if (g_state.triggered || g_state.long_press_triggered)
+            if (!g_state.tracking || g_state.multi_touch_blocked ||
+                key != g_state.tracked_finger)
+            {
+                return g_state.phase == PanelPhase::Open;
+            }
+
+            if (g_state.triggered || g_state.lp_triggered)
                 return true;
 
-            if (g_state.touch_mode == PanelTouchMode::RenameButton ||
-                g_state.touch_mode == PanelTouchMode::DeleteButton ||
-                g_state.touch_mode == PanelTouchMode::RenameSave ||
+            if (g_state.touch_mode == PanelTouchMode::ActionRename ||
+                g_state.touch_mode == PanelTouchMode::ActionDelete ||
+                g_state.touch_mode == PanelTouchMode::RenameConfirm ||
                 g_state.touch_mode == PanelTouchMode::RenameCancel ||
-                g_state.touch_mode == PanelTouchMode::RenameInput)
+                g_state.touch_mode == PanelTouchMode::RenameInput ||
+                g_state.touch_mode == PanelTouchMode::RenameGuard)
             {
                 return true;
             }
 
-            if (g_state.touch_mode == PanelTouchMode::HistoryList &&
-                g_state.document && g_state.history_scroll)
+            // History list: support both smooth vertical scroll AND horizontal left-swipe close
+            if (g_state.phase == PanelPhase::Open &&
+                g_state.touch_mode == PanelTouchMode::HistoryList &&
+                g_state.panel_doc != nullptr &&
+                g_state.history_scroll != nullptr)
             {
-                Rml::Context* context = g_state.document->GetContext();
-                if (!context)
+                Rml::Context* context = g_state.panel_doc->GetContext();
+                if (context == nullptr)
                     return true;
 
                 const Rml::Vector2i dims = context->GetDimensions();
                 const float px = event->tfinger.x * static_cast<float>(dims.x);
                 const float py = event->tfinger.y * static_cast<float>(dims.y);
-                const Uint64 now = SDL_GetTicks();
-                g_state.last_motion_ms = now;
-                PushVelocitySample(now, py);
+                const Uint64 now_ms = SDL_GetTicks();
 
-                const float drag_threshold = 10.0f * GetDpRatio();
+                g_state.last_motion_ms = now_ms;
+                PushVelocitySample(now_ms, py);
+
+                const float drag_thresh = kHistoryDragThresholdDp * GetDpRatio();
                 const float dx_px = px - g_state.start_px_x;
                 const float dy_px = py - g_state.start_px_y;
+                const float max_scroll = GetMaxHistoryScroll();
 
                 if (!g_state.is_scrolling_history)
                 {
-                    // Horizontal left-swipe closes panel even when starting on history.
-                    if (TryEvaluateSwipe(event->tfinger.x, event->tfinger.y, false))
-                    {
-                        g_state.long_press_pending = false;
-                        return true;
-                    }
-
-                    if (std::fabs(dx_px) >= drag_threshold ||
-                        std::fabs(dy_px) >= drag_threshold)
+                    if (std::fabs(dx_px) >= drag_thresh ||
+                        std::fabs(dy_px) >= drag_thresh)
                     {
                         g_state.touch_moved = true;
-                        g_state.long_press_pending = false;
+                        g_state.lp_pending = false;
                     }
 
-                    const float max_scroll = GetMaxHistoryScroll();
+                    // Horizontal left-swipe closes panel cleanly.
+                    if (TryEvaluateSwipe(event->tfinger.x, event->tfinger.y, false))
+                        return true;
+
+                    // Vertical drag scrolls history list.
                     if (max_scroll > kGeometryEpsilon &&
-                        std::fabs(dy_px) >= drag_threshold &&
+                        std::fabs(dy_px) >= drag_thresh &&
                         std::fabs(dy_px) >= std::fabs(dx_px))
                     {
                         g_state.is_scrolling_history = true;
-                        g_state.long_press_pending = false;
-                        ClearActionButtons();
+                        g_state.lp_pending = false;
                         g_state.start_px_y = py;
                         g_state.start_scroll_top =
                             g_state.history_scroll->GetScrollTop();
@@ -1434,21 +1698,19 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                     return true;
                 }
 
-                const float max_scroll = GetMaxHistoryScroll();
                 if (max_scroll > kGeometryEpsilon)
                 {
                     const float delta_y = py - g_state.start_px_y;
-                    const float target = std::clamp(
+                    const float target_scroll = std::clamp(
                         g_state.start_scroll_top - delta_y,
                         0.0f,
                         max_scroll);
-                    g_state.history_scroll->SetScrollTop(target);
+                    g_state.history_scroll->SetScrollTop(target_scroll);
                 }
 
                 return true;
             }
 
-            // Panel hidden or outside history: evaluate horizontal swipe.
             if (TryEvaluateSwipe(event->tfinger.x, event->tfinger.y, false))
                 return true;
 
@@ -1458,46 +1720,49 @@ bool OnSDLEvent(const SDL_Event* event, void*)
         case SDL_EVENT_FINGER_UP:
         {
             const FingerKey key{event->tfinger.touchID, event->tfinger.fingerID};
+            const bool was_open = (g_state.phase == PanelPhase::Open);
             bool handled = false;
-            const bool panel_open = (g_state.phase == PanelPhase::Open);
 
-            if (g_state.tracking &&
-                !g_state.multi_touch_blocked &&
+            if (g_state.tracking && !g_state.multi_touch_blocked &&
                 key == g_state.tracked_finger)
             {
                 const PanelTouchMode mode = g_state.touch_mode;
-                const uint64_t row_id = g_state.pressed_chat_id;
+                const bool was_triggered = g_state.triggered;
+                const bool was_lp = g_state.lp_triggered;
                 const bool was_scrolling = g_state.is_scrolling_history;
                 const bool was_moved = g_state.touch_moved;
                 const bool was_catching = g_state.caught_momentum;
-                const bool was_long_press = g_state.long_press_triggered;
-                const bool already_triggered = g_state.triggered;
-                const float start_x = g_state.start_x;
-                const float start_y = g_state.start_y;
-                const Uint64 now = SDL_GetTicks();
+                const float tap_x = g_state.start_px_x;
+                const float tap_y = g_state.start_px_y;
+                const float start_norm_x = g_state.start_x;
+                const float start_norm_y = g_state.start_y;
+                const Uint64 now_ms = SDL_GetTicks();
                 const float fling_vel =
-                    was_scrolling ? ComputeFlingVelocity(now) : 0.0f;
+                    was_scrolling ? ComputeFlingVelocity(now_ms) : 0.0f;
 
-                float release_px = g_state.start_px_x;
-                float release_py = g_state.start_px_y;
                 Rml::Context* context =
-                    g_state.document ? g_state.document->GetContext() : nullptr;
+                    g_state.panel_doc != nullptr
+                    ? g_state.panel_doc->GetContext()
+                    : nullptr;
 
-                if (context)
+                float up_px = tap_x;
+                float up_py = tap_y;
+                if (context != nullptr)
                 {
                     const Rml::Vector2i dims = context->GetDimensions();
-                    release_px = event->tfinger.x * static_cast<float>(dims.x);
-                    release_py = event->tfinger.y * static_cast<float>(dims.y);
+                    up_px = event->tfinger.x * static_cast<float>(dims.x);
+                    up_py = event->tfinger.y * static_cast<float>(dims.y);
                 }
 
-                const float btn_pad = 12.0f * GetDpRatio();
+                const float dp_ratio = GetDpRatio();
+                const float release_pad = 14.0f * dp_ratio;
 
-                if (!already_triggered && !was_long_press)
+                if (!was_triggered && !was_lp)
                 {
-                    if (mode == PanelTouchMode::RenameSave)
+                    if (mode == PanelTouchMode::RenameConfirm)
                     {
                         if (IsPointInsideElement(
-                                g_state.rename_save, release_px, release_py, btn_pad))
+                                g_state.rename_confirm, up_px, up_py, release_pad))
                         {
                             CommitRename();
                         }
@@ -1506,19 +1771,33 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                     else if (mode == PanelTouchMode::RenameCancel)
                     {
                         if (IsPointInsideElement(
-                                g_state.rename_cancel, release_px, release_py, btn_pad))
+                                g_state.rename_cancel, up_px, up_py, release_pad))
                         {
-                            CloseRenameBar(true);
+                            CancelRename(true);
                         }
                         handled = true;
                     }
                     else if (mode == PanelTouchMode::RenameInput)
                     {
-                        if (context && g_state.rename_input)
+                        if (context != nullptr && g_state.rename_input != nullptr)
                         {
-                            const int px = static_cast<int>(std::round(release_px));
-                            const int py = static_cast<int>(std::round(release_py));
-                            context->ProcessMouseMove(px, py, 0);
+                            const Rml::Vector2f pos =
+                                g_state.rename_input->GetAbsoluteOffset(Rml::BoxArea::Content);
+                            const Rml::Vector2f sz =
+                                g_state.rename_input->GetBox().GetSize(Rml::BoxArea::Content);
+                            const float cx =
+                                sz.x > 2.0f
+                                ? std::clamp(tap_x, pos.x + 1.0f, pos.x + sz.x - 1.0f)
+                                : tap_x;
+                            const float cy =
+                                sz.y > 2.0f
+                                ? std::clamp(tap_y, pos.y + 1.0f, pos.y + sz.y - 1.0f)
+                                : tap_y;
+
+                            context->ProcessMouseMove(
+                                static_cast<int>(std::round(cx)),
+                                static_cast<int>(std::round(cy)),
+                                0);
                             context->ProcessMouseButtonDown(0, 0);
                             context->ProcessMouseButtonUp(0, 0);
 
@@ -1530,31 +1809,32 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                                 g_state.rename_input->Blur();
                             }
 
-                            g_state.rename_input->Focus();
+                            if (context->GetFocusElement() != g_state.rename_input)
+                                g_state.rename_input->Focus();
                         }
                         handled = true;
                     }
-                    else if (mode == PanelTouchMode::RenameButton)
+                    else if (mode == PanelTouchMode::RenameGuard)
                     {
-                        if (Rml::Element* row = FindHistoryRowAtPoint(release_px, release_py);
-                            row && GetRowChatId(row) == row_id)
+                        handled = true;
+                    }
+                    else if (mode == PanelTouchMode::ActionRename)
+                    {
+                        if (g_state.action_session_id != 0 &&
+                            IsPointInsideElement(
+                                g_state.action_rename, up_px, up_py, release_pad))
                         {
-                            Rml::Element* r_btn =
-                                FindActionButtonInRow(row, "history-rename-btn");
-                            if (IsPointInsideElement(r_btn, release_px, release_py, btn_pad))
-                                OpenRenameBarForChat(row_id);
+                            BeginRename(g_state.action_session_id);
                         }
                         handled = true;
                     }
-                    else if (mode == PanelTouchMode::DeleteButton)
+                    else if (mode == PanelTouchMode::ActionDelete)
                     {
-                        if (Rml::Element* row = FindHistoryRowAtPoint(release_px, release_py);
-                            row && GetRowChatId(row) == row_id)
+                        if (g_state.action_session_id != 0 &&
+                            IsPointInsideElement(
+                                g_state.action_delete, up_px, up_py, release_pad))
                         {
-                            Rml::Element* d_btn =
-                                FindActionButtonInRow(row, "history-delete-btn");
-                            if (IsPointInsideElement(d_btn, release_px, release_py, btn_pad))
-                                DeleteChatById(row_id);
+                            DeleteSession(g_state.action_session_id);
                         }
                         handled = true;
                     }
@@ -1562,33 +1842,22 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                     {
                         if (was_scrolling)
                         {
-                            const float dp = GetDpRatio();
-                            if (std::fabs(fling_vel) >= 110.0f * dp &&
-                                g_state.history_scroll)
-                            {
-                                g_state.momentum_active = true;
-                                g_state.momentum_scroll_pos =
-                                    g_state.history_scroll->GetScrollTop();
-                                g_state.momentum_velocity = std::clamp(
-                                    fling_vel,
-                                    -3600.0f * dp,
-                                    3600.0f * dp);
-                                g_state.momentum_last_ms = now;
-                            }
+                            StartHistoryMomentum(fling_vel);
                         }
-                        else
+                        else if (!TryEvaluateSwipe(
+                                     event->tfinger.x, event->tfinger.y, true) &&
+                                 !was_moved && !was_catching)
                         {
-                            if (!TryEvaluateSwipe(event->tfinger.x, event->tfinger.y, true) &&
-                                !was_moved && !was_catching)
+                            if (g_state.action_session_id != 0)
                             {
-                                if (g_state.action_chat_id != 0)
-                                {
-                                    ClearActionButtons();
-                                }
-                                else if (row_id != 0)
-                                {
-                                    SelectChatById(row_id);
-                                }
+                                HideRowActions();
+                            }
+                            else
+                            {
+                                const uint64_t tapped_id =
+                                    FindSessionAtPoint(tap_x, tap_y);
+                                if (tapped_id != 0)
+                                    OpenSession(tapped_id);
                             }
                         }
                         handled = true;
@@ -1598,24 +1867,21 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                         handled = TryEvaluateSwipe(
                             event->tfinger.x, event->tfinger.y, true);
 
-                        if (!handled && panel_open &&
-                            (!g_state.using_overlay ||
-                             Ultron_IsTopOverlayElement(kPanelElementId)))
+                        if (!handled && was_open)
                         {
-                            const float dx = std::abs(event->tfinger.x - start_x);
-                            const float dy = std::abs(event->tfinger.y - start_y);
-                            if (dx <= kBackdropTapMaxMove &&
-                                dy <= kBackdropTapMaxMove)
+                            const float dx = std::abs(event->tfinger.x - start_norm_x);
+                            const float dy = std::abs(event->tfinger.y - start_norm_y);
+                            if (dx <= kBackdropTapMaxMove && dy <= kBackdropTapMaxMove)
                             {
-                                if (start_x > kPanelRightEdgeNorm &&
-                                    event->tfinger.x > kPanelRightEdgeNorm)
+                                if (g_state.action_session_id != 0)
+                                {
+                                    HideRowActions();
+                                    handled = true;
+                                }
+                                else if (start_norm_x > kPanelRightEdgeNorm &&
+                                         event->tfinger.x > kPanelRightEdgeNorm)
                                 {
                                     handled = RequestClose();
-                                }
-                                else if (g_state.action_chat_id != 0)
-                                {
-                                    ClearActionButtons();
-                                    handled = true;
                                 }
                             }
                         }
@@ -1623,7 +1889,7 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                 }
                 else
                 {
-                    handled = panel_open || already_triggered;
+                    handled = true;
                 }
             }
 
@@ -1634,7 +1900,7 @@ bool OnSDLEvent(const SDL_Event* event, void*)
             if (g_state.active_fingers.empty())
                 g_state.multi_touch_blocked = false;
 
-            return handled || panel_open;
+            return handled || was_open;
         }
 
         case SDL_EVENT_FINGER_CANCELED:
@@ -1648,7 +1914,7 @@ bool OnSDLEvent(const SDL_Event* event, void*)
             if (g_state.active_fingers.empty())
                 g_state.multi_touch_blocked = false;
 
-            return false;
+            return g_state.phase == PanelPhase::Open;
         }
 
         default:
@@ -1657,11 +1923,13 @@ bool OnSDLEvent(const SDL_Event* event, void*)
 }
 
 // -----------------------------------------------------------------------------
-// Per-frame tick (panel open/close + long-press timer + smooth scroll momentum)
+// Per-frame tick: open animation frame, close fallback, long-press, momentum
 // -----------------------------------------------------------------------------
 
-void OnFrame(float, Uint64 now_ms, void*)
+void OnFrame(float delta_seconds, Uint64 now_ms, void*)
 {
+    EnsureHistoryCallbacksBound();
+    LoadHistoryFromDisk();
     SyncExternalHide();
 
     if (g_state.phase == PanelPhase::OpeningWaitFrame)
@@ -1685,108 +1953,107 @@ void OnFrame(float, Uint64 now_ms, void*)
         return;
     }
 
-    // Long-press detection on history rows
-    if (g_state.long_press_pending &&
+    if (g_state.phase != PanelPhase::Open)
+        return;
+
+    // 1. Long-press detection on a history item (600ms hold -> Rename/Delete symbols)
+    if (g_state.lp_pending &&
         g_state.tracking &&
         g_state.touch_mode == PanelTouchMode::HistoryList &&
         !g_state.is_scrolling_history &&
         !g_state.touch_moved &&
-        g_state.phase == PanelPhase::Open &&
-        now_ms >= g_state.long_press_start_ms &&
-        (now_ms - g_state.long_press_start_ms) >= kLongPressDurationMs)
+        g_state.lp_session_id != 0)
     {
-        g_state.long_press_pending = false;
-        g_state.long_press_triggered = true;
-        g_state.action_chat_id = g_state.long_press_chat_id;
-        UpdateRowClassesInPlace();
+        if (now_ms >= g_state.lp_start_ms &&
+            (now_ms - g_state.lp_start_ms) >= kHistoryLongPressMs)
+        {
+            const uint64_t target_id = g_state.lp_session_id;
+            g_state.lp_pending = false;
+            g_state.lp_triggered = true;
+            OpenRowActions(target_id);
+        }
     }
 
-    // Smooth exponential momentum scroll inside #history-scroll
-    if (g_state.momentum_active &&
-        g_state.phase == PanelPhase::Open &&
-        g_state.history_scroll)
+    // 2. Smooth exponential momentum scroll inside #history-scroll
+    if (g_state.momentum_active && g_state.history_scroll != nullptr)
     {
         const float max_scroll = GetMaxHistoryScroll();
         if (max_scroll <= kGeometryEpsilon)
         {
             g_state.history_scroll->SetScrollTop(0.0f);
-            StopHistoryMomentum();
+            g_state.momentum_active = false;
+            g_state.momentum_velocity = 0.0f;
             return;
         }
 
-        const Uint64 elapsed_ms =
-            now_ms >= g_state.momentum_last_ms
-            ? (now_ms - g_state.momentum_last_ms)
-            : 0;
-        g_state.momentum_last_ms = now_ms;
+        const float dt = std::min(std::max(delta_seconds, 0.0f), 0.05f);
+        const float decay = std::exp(-kMomentumFriction * dt);
+        const float delta =
+            g_state.momentum_velocity * (1.0f - decay) / kMomentumFriction;
 
-        if (elapsed_ms > 0)
+        g_state.momentum_pos += delta;
+        g_state.momentum_velocity *= decay;
+
+        bool hit_edge = false;
+        if (g_state.momentum_pos <= 0.0f)
         {
-            const float dt = std::min(
-                static_cast<float>(elapsed_ms) * 0.001f,
-                0.05f);
-            const float decay = std::exp(-kMomentumFriction * dt);
-            const float delta =
-                g_state.momentum_velocity * (1.0f - decay) / kMomentumFriction;
+            g_state.momentum_pos = 0.0f;
+            hit_edge = true;
+        }
+        else if (g_state.momentum_pos >= max_scroll)
+        {
+            g_state.momentum_pos = max_scroll;
+            hit_edge = true;
+        }
 
-            g_state.momentum_scroll_pos += delta;
-            g_state.momentum_velocity *= decay;
+        g_state.history_scroll->SetScrollTop(g_state.momentum_pos);
 
-            bool hit_edge = false;
-            if (g_state.momentum_scroll_pos <= 0.0f)
-            {
-                g_state.momentum_scroll_pos = 0.0f;
-                hit_edge = true;
-            }
-            else if (g_state.momentum_scroll_pos >= max_scroll)
-            {
-                g_state.momentum_scroll_pos = max_scroll;
-                hit_edge = true;
-            }
-
-            g_state.history_scroll->SetScrollTop(g_state.momentum_scroll_pos);
-
-            if (hit_edge ||
-                std::fabs(g_state.momentum_velocity) < 18.0f * GetDpRatio())
-            {
-                StopHistoryMomentum();
-            }
+        const float stop_threshold = 18.0f * GetDpRatio();
+        if (hit_edge || std::fabs(g_state.momentum_velocity) < stop_threshold)
+        {
+            g_state.momentum_active = false;
+            g_state.momentum_velocity = 0.0f;
         }
     }
 }
 
 // -----------------------------------------------------------------------------
-// RmlUi events (load, desktop click fallback, transitionend)
+// RmlUi event handlers (load, click fallback, transitionend)
 // -----------------------------------------------------------------------------
 
-bool OnRmlLoad(Rml::Event* event, void*)
+bool IsDescendantOf(Rml::Element* element, Rml::Element* ancestor)
 {
-    if (!event)
-        return false;
-
-    BindPanelDocument(event->GetTargetElement());
+    while (element != nullptr)
+    {
+        if (element == ancestor)
+            return true;
+        element = element->GetParentNode();
+    }
     return false;
 }
 
-Rml::Element* FindAncestorWithClass(Rml::Element* el, const char* class_name)
+bool OnRmlLoad(Rml::Event* event, void*)
 {
-    while (el != nullptr)
-    {
-        if (el->IsClassSet(class_name))
-            return el;
-        el = el->GetParentNode();
-    }
-    return nullptr;
-}
+    if (event == nullptr)
+        return false;
 
-bool IsInsideId(Rml::Element* el, const char* id)
-{
-    while (el != nullptr)
+    Rml::Element* target = event->GetTargetElement();
+    if (target == nullptr)
+        return false;
+
+    Rml::ElementDocument* doc = target->GetOwnerDocument();
+    if (doc != nullptr && doc->GetElementById(kPanelElementId) != nullptr)
     {
-        if (el->GetId() == id)
-            return true;
-        el = el->GetParentNode();
+        BindPanelDocument(doc);
+        LoadHistoryFromDisk();
+        EnsureHistoryCallbacksBound();
+        RebuildHistoryList();
     }
+    else if (g_state.panel_doc != nullptr && !g_state.font_synced)
+    {
+        SyncFontFamilyFromBaseDocument();
+    }
+
     return false;
 }
 
@@ -1795,47 +2062,52 @@ bool OnRmlClick(Rml::Event* event, void*)
     if (g_state.suppress_click_until_ms != 0)
     {
         const Uint64 now_ms = SDL_GetTicks();
-        g_state.suppress_click_until_ms = 0;
         if (now_ms <= g_state.suppress_click_until_ms)
+        {
+            g_state.suppress_click_until_ms = 0;
             return true;
+        }
+        g_state.suppress_click_until_ms = 0;
     }
 
-    if (!event || g_state.phase != PanelPhase::Open)
+    if (event == nullptr || g_state.phase != PanelPhase::Open)
         return false;
 
     Rml::Element* target = event->GetTargetElement();
-    if (!target || target->GetOwnerDocument() != g_state.document)
+    if (target == nullptr)
         return false;
 
-    if (IsInsideId(target, kRenameSaveId))
+    // Desktop mouse click fallbacks
+    if (IsDescendantOf(target, g_state.rename_confirm))
     {
         CommitRename();
         return true;
     }
-    if (IsInsideId(target, kRenameCancelId))
+    if (IsDescendantOf(target, g_state.rename_cancel))
     {
-        CloseRenameBar(true);
+        CancelRename(true);
         return true;
     }
-    if (FindAncestorWithClass(target, "history-rename-btn"))
+    if (IsDescendantOf(target, g_state.action_rename))
     {
-        if (Rml::Element* row = FindAncestorWithClass(target, "history-item"))
-            OpenRenameBarForChat(GetRowChatId(row));
+        if (g_state.action_session_id != 0)
+            BeginRename(g_state.action_session_id);
         return true;
     }
-    if (FindAncestorWithClass(target, "history-delete-btn"))
+    if (IsDescendantOf(target, g_state.action_delete))
     {
-        if (Rml::Element* row = FindAncestorWithClass(target, "history-item"))
-            DeleteChatById(GetRowChatId(row));
+        if (g_state.action_session_id != 0)
+            DeleteSession(g_state.action_session_id);
         return true;
     }
-    if (Rml::Element* row = FindAncestorWithClass(target, "history-item"))
+
+    for (const RowBinding& binding : g_state.row_bindings)
     {
-        if (g_state.action_chat_id != 0)
-            ClearActionButtons();
-        else
-            SelectChatById(GetRowChatId(row));
-        return true;
+        if (IsDescendantOf(target, binding.element))
+        {
+            OpenSession(binding.session_id);
+            return true;
+        }
     }
 
     return false;
@@ -1853,11 +2125,17 @@ bool OnRmlTransitionEnd(Rml::Event* event, void*)
     return false;
 }
 
+// -----------------------------------------------------------------------------
+// Automatic module registration
+// -----------------------------------------------------------------------------
+
 struct SlidePanelSwipeRegistrar
 {
     SlidePanelSwipeRegistrar()
     {
         constexpr int kPriority = 100;
+
+        EnsureHistoryCallbacksBound();
 
         Ultron_RegisterEventHandler(
             kModuleName, SDL_EVENT_FINGER_DOWN, OnSDLEvent, nullptr, kPriority);
@@ -1891,81 +2169,3 @@ struct SlidePanelSwipeRegistrar
 const SlidePanelSwipeRegistrar g_slide_panel_swipe_registrar{};
 
 } // namespace
-
-// -----------------------------------------------------------------------------
-// History bridge API called by home.cpp (zero changes required in main.cpp)
-// -----------------------------------------------------------------------------
-
-void UltronHistory_SyncMessages(const std::vector<Rml::String>& messages)
-{
-    LoadHistoryFromDisk();
-
-    if (messages.empty())
-        return;
-
-    if (g_state.active_chat_id == 0)
-    {
-        ChatSession session;
-        session.id = g_state.next_chat_id++;
-        session.custom_title = false;
-        session.title = FormatDisplayTitle(messages.front());
-        session.messages = messages;
-
-        g_state.active_chat_id = session.id;
-        g_state.sessions.insert(g_state.sessions.begin(), std::move(session));
-
-        if (g_state.sessions.size() > kMaxStoredSessions)
-            g_state.sessions.resize(kMaxStoredSessions);
-    }
-    else
-    {
-        auto it = std::find_if(
-            g_state.sessions.begin(),
-            g_state.sessions.end(),
-            [](const ChatSession& s) { return s.id == g_state.active_chat_id; });
-
-        if (it == g_state.sessions.end())
-        {
-            ChatSession session;
-            session.id = g_state.active_chat_id;
-            session.custom_title = false;
-            session.title = FormatDisplayTitle(messages.front());
-            session.messages = messages;
-            g_state.sessions.insert(g_state.sessions.begin(), std::move(session));
-        }
-        else
-        {
-            it->messages = messages;
-            if (!it->custom_title)
-                it->title = FormatDisplayTitle(messages.front());
-
-            // Move the updated chat to the top (most recent).
-            if (it != g_state.sessions.begin())
-            {
-                ChatSession moved = std::move(*it);
-                g_state.sessions.erase(it);
-                g_state.sessions.insert(g_state.sessions.begin(), std::move(moved));
-            }
-        }
-    }
-
-    SaveHistoryToDisk();
-    RebuildHistoryList();
-}
-
-void UltronHistory_StartNewChat()
-{
-    LoadHistoryFromDisk();
-    g_state.active_chat_id = 0;
-    ClearActionButtons();
-    UpdateRowClassesInPlace();
-}
-
-void UltronHistory_RegisterFontFamily(const char* font_family)
-{
-    if (!font_family || font_family[0] == '\0')
-        return;
-
-    g_state.inherited_font_family = font_family;
-    ApplyInheritedFont();
-}
