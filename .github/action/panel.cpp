@@ -2,6 +2,7 @@
 // Standalone C++20 overlay module:
 // - Finger swipe, backdrop tap, and Back-button control for #slide-panel
 // - Half-panel persistent chat history (saved via SDL_GetPrefPath)
+// - Active chat auto-promoted to top with bright cyan dot indicator
 // - Smooth vertical momentum scroll inside #history-scroll
 // - Long-press symbol-only Rename (pencil) & Delete (dustbin) actions
 
@@ -162,6 +163,7 @@ struct PanelState
     bool storage_loaded = false;
     bool callbacks_bound = false;
     bool list_dirty = true;
+    bool scroll_to_top_pending = false;
 
     // Persistent chat history store
     uint64_t next_session_id = 1;
@@ -352,7 +354,7 @@ std::string MakeAutoTitle(std::string_view message)
     if (cleaned.empty())
         return "Chat";
 
-    constexpr size_t kMaxCodepoints = 30;
+    constexpr size_t kMaxCodepoints = 28;
     size_t codepoints = 0;
     size_t cut_index = cleaned.size();
 
@@ -1018,30 +1020,48 @@ void DeleteSession(uint64_t session_id)
 
 void OpenSession(uint64_t session_id)
 {
-    ChatSession* session = FindSessionById(session_id);
-    if (session == nullptr)
+    size_t found_index = g_state.sessions.size();
+    for (size_t i = 0; i < g_state.sessions.size(); ++i)
+    {
+        if (g_state.sessions[i].id == session_id)
+        {
+            found_index = i;
+            break;
+        }
+    }
+
+    if (found_index >= g_state.sessions.size())
         return;
 
     HideRowActions();
     if (g_state.rename_active)
         CancelRename(true);
 
-    g_state.active_session_id = session->id;
+    // Move the activated chat automatically to the very top of the list.
+    if (found_index > 0)
+    {
+        ChatSession selected = std::move(g_state.sessions[found_index]);
+        g_state.sessions.erase(
+            g_state.sessions.begin() + static_cast<std::ptrdiff_t>(found_index));
+        g_state.sessions.insert(g_state.sessions.begin(), std::move(selected));
+    }
+
+    ChatSession& active = g_state.sessions.front();
+    g_state.active_session_id = active.id;
 
     std::vector<const char*> ptrs;
-    ptrs.reserve(session->messages.size());
-    for (const std::string& msg : session->messages)
+    ptrs.reserve(active.messages.size());
+    for (const std::string& msg : active.messages)
         ptrs.push_back(msg.c_str());
 
     UltronChat_LoadMessages(
         ptrs.empty() ? nullptr : ptrs.data(),
         ptrs.size());
 
-    for (const RowBinding& binding : g_state.row_bindings)
-    {
-        if (binding.element != nullptr)
-            binding.element->SetClass("active", binding.session_id == session->id);
-    }
+    SaveHistoryToDisk();
+    g_state.list_dirty = true;
+    g_state.scroll_to_top_pending = true;
+    RebuildHistoryList();
 
     RequestClose();
 }
@@ -1082,8 +1102,14 @@ void RebuildHistoryList()
         if (session.id == g_state.active_session_id)
             row->SetClass("active", true);
 
-        Rml::ElementPtr title_div = g_state.panel_doc->CreateElement("div");
-        if (title_div != nullptr)
+        // Round dot indicator (hollow for saved, glowing solid for active)
+        if (Rml::ElementPtr dot = g_state.panel_doc->CreateElement("div"))
+        {
+            dot->SetClass("history-dot", true);
+            row->AppendChild(std::move(dot));
+        }
+
+        if (Rml::ElementPtr title_div = g_state.panel_doc->CreateElement("div"))
         {
             title_div->SetClass("history-title", true);
             if (Rml::ElementPtr text_node =
@@ -1128,8 +1154,16 @@ void RebuildHistoryList()
 
     if (g_state.history_scroll != nullptr)
     {
-        const float clamped = std::clamp(saved_scroll, 0.0f, GetMaxHistoryScroll());
-        g_state.history_scroll->SetScrollTop(clamped);
+        if (g_state.scroll_to_top_pending)
+        {
+            g_state.history_scroll->SetScrollTop(0.0f);
+            g_state.scroll_to_top_pending = false;
+        }
+        else
+        {
+            const float clamped = std::clamp(saved_scroll, 0.0f, GetMaxHistoryScroll());
+            g_state.history_scroll->SetScrollTop(clamped);
+        }
     }
 }
 
@@ -1194,6 +1228,7 @@ void OnChatMessagesChanged(const char* const* messages, size_t count)
 
     SaveHistoryToDisk();
     g_state.list_dirty = true;
+    g_state.scroll_to_top_pending = true;
 
     if (g_state.phase == PanelPhase::Open)
         RebuildHistoryList();
@@ -1206,6 +1241,7 @@ void OnNewChatRequested()
     // Keep previous session saved in history; next sent message starts a new entry.
     g_state.active_session_id = 0;
     g_state.list_dirty = true;
+    g_state.scroll_to_top_pending = true;
 
     if (g_state.phase == PanelPhase::Open)
         RebuildHistoryList();
