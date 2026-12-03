@@ -107,7 +107,7 @@
       align-items: center;
       padding: 4dp 6dp 4dp 12dp;
       border-radius: 18dp;
-      border: 1dp rgba(115, 217, 237, 0.65);
+      border: 1dp rgba(115, 217, 237, 165);
       background-color: #071319;
       z-index: 20;
     }
@@ -130,23 +130,25 @@
       line-height: 28dp;
     }
 
-    /* Wide half-panel horizontal separator */
+    /* Long, razor-thin half-panel horizontal separator */
     #history-divider {
       position: absolute;
       left: 3%;
       width: 94%;
       top: 50%;
-      height: 1.5dp;
+      height: 1dp;
       decorator: linear-gradient(
         to right,
         transparent 0%,
-        rgba(57, 141, 165, 0.50) 8%,
-        rgba(115, 217, 237, 0.85) 35%,
-        #c8f7ff 50%,
-        rgba(115, 217, 237, 0.85) 65%,
-        rgba(57, 141, 165, 0.50) 92%,
+        #163b4a 7%,
+        #2d6f85 22%,
+        #68cbe0 41%,
+        #e0fcff 50%,
+        #68cbe0 59%,
+        #2d6f85 78%,
+        #163b4a 93%,
         transparent 100%
-      );
+      ) border-box;
     }
 
     /* Scrollable chat history container starting at half panel */
@@ -225,12 +227,11 @@
       height: 8dp;
     }
 
-    /* Active chat glowing dot (same cyan glow) */
+    /* Active chat minor soft cyan glow (RmlUi 0-255 alpha) */
     .history-item.active .history-dot {
       box-shadow:
-        rgba(141, 238, 255, 0.95) 0px 0px 3px,
-        rgba(50, 191, 224, 0.75) 0px 0px 7px,
-        rgba(8, 126, 168, 0.45) 0px 0px 11px;
+        rgba(141, 238, 255, 160) 0px 0px 4dp,
+        rgba(50, 191, 224, 85) 0px 0px 8dp;
     }
 
     /* Symbol-only row actions container (moved into long-pressed row) */
@@ -249,8 +250,8 @@
       width: 30dp;
       height: 30dp;
       border-radius: 15dp;
-      border: 1dp rgba(115, 217, 237, 0.35);
-      background-color: rgba(12, 34, 44, 0.85);
+      border: 1dp rgba(115, 217, 237, 90);
+      background-color: rgba(12, 34, 44, 218);
       box-sizing: border-box;
       flex: 0 0 auto;
     }
@@ -260,8 +261,8 @@
     }
 
     .icon-btn.danger {
-      border: 1dp rgba(255, 118, 134, 0.45);
-      background-color: rgba(54, 16, 24, 0.85);
+      border: 1dp rgba(255, 118, 134, 115);
+      background-color: rgba(54, 16, 24, 218);
     }
 
     .icon-svg {
