@@ -85,14 +85,21 @@ constexpr float kPanelRightEdgeNorm = 0.785f;    // left(3.9%) + width(74.6%)
 constexpr Uint64 kClickSuppressMs = 140;         // block accidental click right after swipe/touch
 constexpr Uint64 kCloseFallbackMs = 780;         // matches 0.72s CSS transition + safety margin
 
-// History interaction & smooth scroll physics
+// History interaction & Gemini-grade silky fluid scroll physics
 constexpr Uint64 kHistoryLongPressMs = 600;
-constexpr float kHistoryDragThresholdDp = 9.0f;
+constexpr float kHistoryDragThresholdDp = 5.5f;
 constexpr float kGeometryEpsilon = 0.5f;
-constexpr size_t kVelocitySampleCapacity = 8;
-constexpr Uint64 kVelocityWindowMs = 100;
-constexpr Uint64 kFlingStationaryCutoffMs = 65;
-constexpr float kMomentumFriction = 3.2f;
+constexpr size_t kVelocitySampleCapacity = 16;
+constexpr double kVelocityWindowSec = 0.115;
+constexpr double kFlingStationaryCutoffSec = 0.070;
+constexpr float kMinFlingVelocityDp = 42.0f;
+constexpr float kHistoryMaxFlingVelocityDp = 15000.0f;
+constexpr float kFrictionHighSpeed = 1.15f;
+constexpr float kFrictionLowSpeed = 1.85f;
+constexpr float kFrictionBlendSpeedDp = 2000.0f;
+constexpr float kStopVelocityDp = 5.0f;
+constexpr float kChainBoostFactor = 0.85f;
+constexpr Uint64 kChainWindowMs = 520;
 
 // Keep 1.0f to allow right-swipe anywhere on screen.
 constexpr float kOpenMaxStartX = 1.0f;
@@ -128,7 +135,7 @@ struct FingerKey
 
 struct TouchSample
 {
-    Uint64 time_ms = 0;
+    Uint64 perf_ticks = 0;
     float y = 0.0f;
 };
 
@@ -198,11 +205,17 @@ struct PanelState
     float start_px_x = 0.0f;       // pixels
     float start_px_y = 0.0f;       // pixels
     float start_scroll_top = 0.0f;
+    float smoothed_drag_y = 0.0f;
+    bool have_smoothed_drag_y = false;
     Uint64 start_ms = 0;
-    Uint64 last_motion_ms = 0;
+    Uint64 last_motion_perf = 0;
 
     std::array<TouchSample, kVelocitySampleCapacity> velocity_samples{};
     size_t velocity_sample_count = 0;
+
+    // Carried momentum for consecutive fast-flick chaining
+    float carried_velocity = 0.0f;
+    Uint64 carried_time_ms = 0;
 
     // Long-press state on a history row
     bool lp_pending = false;
@@ -210,12 +223,19 @@ struct PanelState
     uint64_t lp_session_id = 0;
     Uint64 lp_start_ms = 0;
 
-    // Smooth momentum scroll for #history-scroll
+    // High-res fluid momentum scroll for #history-scroll
     bool momentum_active = false;
-    float momentum_pos = 0.0f;
+    double momentum_pos = 0.0;
     float momentum_velocity = 0.0f;
+    Uint64 last_frame_perf = 0;
 
     Uint64 suppress_click_until_ms = 0;
+
+    void ClearCarriedMomentum() noexcept
+    {
+        carried_velocity = 0.0f;
+        carried_time_ms = 0;
+    }
 
     void ResetGesture() noexcept
     {
@@ -225,6 +245,9 @@ struct PanelState
         is_scrolling_history = false;
         touch_moved = false;
         caught_momentum = false;
+        smoothed_drag_y = 0.0f;
+        have_smoothed_drag_y = false;
+        last_motion_perf = 0;
         velocity_sample_count = 0;
         lp_pending = false;
         lp_triggered = false;
@@ -236,9 +259,11 @@ struct PanelState
     {
         active_fingers.clear();
         ResetGesture();
+        ClearCarriedMomentum();
         multi_touch_blocked = false;
         momentum_active = false;
         momentum_velocity = 0.0f;
+        last_frame_perf = 0;
     }
 };
 
@@ -419,12 +444,19 @@ float GetMaxHistoryScroll()
             g_state.history_scroll->GetClientHeight());
 }
 
-void PushVelocitySample(Uint64 time_ms, float y)
+void PushVelocitySample(Uint64 perf_ticks, float y)
 {
+    if (g_state.velocity_sample_count > 0 &&
+        perf_ticks <= g_state.velocity_samples[g_state.velocity_sample_count - 1].perf_ticks)
+    {
+        g_state.velocity_samples[g_state.velocity_sample_count - 1].y = y;
+        return;
+    }
+
     if (g_state.velocity_sample_count < kVelocitySampleCapacity)
     {
         g_state.velocity_samples[g_state.velocity_sample_count++] =
-            TouchSample{time_ms, y};
+            TouchSample{perf_ticks, y};
         return;
     }
 
@@ -432,31 +464,42 @@ void PushVelocitySample(Uint64 time_ms, float y)
         g_state.velocity_samples[i - 1] = g_state.velocity_samples[i];
 
     g_state.velocity_samples[kVelocitySampleCapacity - 1] =
-        TouchSample{time_ms, y};
+        TouchSample{perf_ticks, y};
 }
 
-float ComputeFlingVelocity(Uint64 release_ms)
+float ComputeFlingVelocity(Uint64 release_perf)
 {
     if (g_state.velocity_sample_count < 2)
         return 0.0f;
 
-    if (release_ms > g_state.last_motion_ms &&
-        release_ms - g_state.last_motion_ms > kFlingStationaryCutoffMs)
-    {
+    const Uint64 freq = SDL_GetPerformanceFrequency();
+    if (freq == 0)
         return 0.0f;
+
+    const double inv_freq = 1.0 / static_cast<double>(freq);
+
+    if (release_perf > g_state.last_motion_perf)
+    {
+        const double pause_sec =
+            static_cast<double>(release_perf - g_state.last_motion_perf) * inv_freq;
+        if (pause_sec > kFlingStationaryCutoffSec)
+            return 0.0f;
     }
 
-    const TouchSample& newest =
-        g_state.velocity_samples[g_state.velocity_sample_count - 1];
-    const TouchSample* oldest = &newest;
+    const size_t n = g_state.velocity_sample_count;
+    const Uint64 newest_perf = g_state.velocity_samples[n - 1].perf_ticks;
 
-    for (size_t i = g_state.velocity_sample_count; i-- > 0;)
+    size_t first_idx = n - 1;
+    for (size_t i = n; i-- > 0;)
     {
-        const TouchSample& sample = g_state.velocity_samples[i];
-        if (newest.time_ms >= sample.time_ms &&
-            newest.time_ms - sample.time_ms <= kVelocityWindowMs)
+        const double age_sec =
+            newest_perf >= g_state.velocity_samples[i].perf_ticks
+            ? static_cast<double>(newest_perf - g_state.velocity_samples[i].perf_ticks) * inv_freq
+            : 0.0;
+
+        if (age_sec <= kVelocityWindowSec)
         {
-            oldest = &sample;
+            first_idx = i;
         }
         else
         {
@@ -464,18 +507,67 @@ float ComputeFlingVelocity(Uint64 release_ms)
         }
     }
 
-    if (newest.time_ms <= oldest->time_ms)
+    if (first_idx >= n - 1)
         return 0.0f;
 
-    const float dt_sec =
-        static_cast<float>(newest.time_ms - oldest->time_ms) * 0.001f;
-    if (dt_sec < 0.004f)
+    double weighted_vel_sum = 0.0;
+    double weight_sum = 0.0;
+    double prev_seg_vel = 0.0;
+    bool have_prev_seg = false;
+
+    const double total_span = std::max(
+        0.001,
+        static_cast<double>(newest_perf - g_state.velocity_samples[first_idx].perf_ticks) * inv_freq);
+
+    for (size_t i = first_idx + 1; i < n; ++i)
+    {
+        const TouchSample& a = g_state.velocity_samples[i - 1];
+        const TouchSample& b = g_state.velocity_samples[i];
+
+        if (b.perf_ticks <= a.perf_ticks)
+            continue;
+
+        const double seg_dt =
+            static_cast<double>(b.perf_ticks - a.perf_ticks) * inv_freq;
+        if (seg_dt < 0.0006)
+            continue;
+
+        const double seg_vel = -static_cast<double>(b.y - a.y) / seg_dt;
+
+        // Filter out Android touch-lift micro-deceleration on the final sample.
+        if (i == n - 1 &&
+            have_prev_seg &&
+            seg_dt < 0.014 &&
+            std::fabs(seg_vel) < std::fabs(prev_seg_vel) * 0.45)
+        {
+            continue;
+        }
+
+        const double progress = std::clamp(
+            static_cast<double>(b.perf_ticks - g_state.velocity_samples[first_idx].perf_ticks) *
+                inv_freq / total_span,
+            0.0,
+            1.0);
+
+        const double recency_weight = (0.30 + 1.70 * progress * progress) * seg_dt;
+
+        weighted_vel_sum += seg_vel * recency_weight;
+        weight_sum += recency_weight;
+        prev_seg_vel = seg_vel;
+        have_prev_seg = true;
+    }
+
+    if (weight_sum <= 0.0)
         return 0.0f;
 
-    return -(newest.y - oldest->y) / dt_sec;
+    return static_cast<float>(weighted_vel_sum / weight_sum);
 }
 
-void StartHistoryMomentum(float velocity_px_per_sec)
+void StartHistoryMomentum(
+    float raw_velocity_px_per_sec,
+    float carried_velocity,
+    Uint64 carried_time_ms,
+    Uint64 release_ms)
 {
     if (g_state.history_scroll == nullptr || GetMaxHistoryScroll() <= kGeometryEpsilon)
     {
@@ -485,19 +577,37 @@ void StartHistoryMomentum(float velocity_px_per_sec)
     }
 
     const float dp_ratio = GetDpRatio();
-    const float min_fling = 110.0f * dp_ratio;
-    if (std::fabs(velocity_px_per_sec) < min_fling)
+    const float min_fling = kMinFlingVelocityDp * dp_ratio;
+    if (std::fabs(raw_velocity_px_per_sec) < min_fling)
     {
         g_state.momentum_active = false;
         g_state.momentum_velocity = 0.0f;
         return;
     }
 
-    const float max_fling = 3600.0f * dp_ratio;
+    // Progressive Gemini-like speed curve: 1:1 gentle -> up to 2.25x fast flick.
+    const float abs_dp_vel = std::fabs(raw_velocity_px_per_sec) / dp_ratio;
+    float speed_scale = 1.0f;
+    if (abs_dp_vel > 500.0f)
+    {
+        const float t = std::min((abs_dp_vel - 500.0f) / 2700.0f, 1.0f);
+        speed_scale = 1.0f + 1.25f * (t * (0.45f + 0.55f * t));
+    }
+
+    float velocity = raw_velocity_px_per_sec * speed_scale;
+
+    // Chain momentum on consecutive flicks in the same direction.
+    if (release_ms >= carried_time_ms &&
+        (release_ms - carried_time_ms) <= kChainWindowMs &&
+        (carried_velocity * velocity) > 0.0f)
+    {
+        velocity += carried_velocity * kChainBoostFactor;
+    }
+
+    const float max_fling = kHistoryMaxFlingVelocityDp * dp_ratio;
     g_state.momentum_active = true;
-    g_state.momentum_pos = g_state.history_scroll->GetScrollTop();
-    g_state.momentum_velocity =
-        std::clamp(velocity_px_per_sec, -max_fling, max_fling);
+    g_state.momentum_pos = static_cast<double>(g_state.history_scroll->GetScrollTop());
+    g_state.momentum_velocity = std::clamp(velocity, -max_fling, max_fling);
 }
 
 // -----------------------------------------------------------------------------
@@ -1290,6 +1400,7 @@ void SyncExternalHide()
         g_state.close_start_ms = 0;
         g_state.momentum_active = false;
         g_state.momentum_velocity = 0.0f;
+        g_state.ClearCarriedMomentum();
     }
 }
 
@@ -1307,6 +1418,7 @@ void FinishClose()
     g_state.close_start_ms = 0;
     g_state.momentum_active = false;
     g_state.momentum_velocity = 0.0f;
+    g_state.ClearCarriedMomentum();
 
     if (was_overlay)
         Ultron_HideOverlayByElement(kPanelElementId);
@@ -1386,6 +1498,7 @@ bool RequestClose()
 
     g_state.momentum_active = false;
     g_state.momentum_velocity = 0.0f;
+    g_state.ClearCarriedMomentum();
 
     if (g_state.phase == PanelPhase::OpeningWaitFrame)
     {
@@ -1575,19 +1688,22 @@ bool OnSDLEvent(const SDL_Event* event, void*)
             }
 
             const Uint64 now_ms = SDL_GetTicks();
+            const Uint64 now_perf = SDL_GetPerformanceCounter();
             g_state.tracked_finger = key;
             g_state.tracking = true;
             g_state.triggered = false;
             g_state.is_scrolling_history = false;
             g_state.touch_moved = false;
             g_state.caught_momentum = false;
+            g_state.smoothed_drag_y = 0.0f;
+            g_state.have_smoothed_drag_y = false;
             g_state.lp_pending = false;
             g_state.lp_triggered = false;
             g_state.lp_session_id = 0;
             g_state.start_x = event->tfinger.x;
             g_state.start_y = event->tfinger.y;
             g_state.start_ms = now_ms;
-            g_state.last_motion_ms = now_ms;
+            g_state.last_motion_perf = now_perf;
             g_state.velocity_sample_count = 0;
 
             // Hidden / animating-out: observe passively so home.cpp & selection.cpp work normally.
@@ -1659,7 +1775,17 @@ bool OnSDLEvent(const SDL_Event* event, void*)
             {
                 const bool was_gliding =
                     g_state.momentum_active &&
-                    std::fabs(g_state.momentum_velocity) > 80.0f * dp_ratio;
+                    std::fabs(g_state.momentum_velocity) > 70.0f * dp_ratio;
+
+                if (was_gliding)
+                {
+                    g_state.carried_velocity = g_state.momentum_velocity;
+                    g_state.carried_time_ms = now_ms;
+                }
+                else
+                {
+                    g_state.ClearCarriedMomentum();
+                }
 
                 g_state.momentum_active = false;
                 g_state.momentum_velocity = 0.0f;
@@ -1667,7 +1793,9 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                 g_state.touch_mode = PanelTouchMode::HistoryList;
                 g_state.caught_momentum = was_gliding;
                 g_state.start_scroll_top = g_state.history_scroll->GetScrollTop();
-                PushVelocitySample(now_ms, py);
+                g_state.smoothed_drag_y = py;
+                g_state.have_smoothed_drag_y = false;
+                PushVelocitySample(now_perf, py);
 
                 if (!was_gliding && g_state.action_session_id == 0)
                 {
@@ -1684,6 +1812,7 @@ bool OnSDLEvent(const SDL_Event* event, void*)
             }
 
             // 4. Top 50% of panel or right backdrop
+            g_state.ClearCarriedMomentum();
             g_state.touch_mode = PanelTouchMode::SwipeOnly;
             return true;
         }
@@ -1717,7 +1846,7 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                 return true;
             }
 
-            // History list: support both smooth vertical scroll AND horizontal left-swipe close
+            // History list: silky vertical scroll + horizontal left-swipe close
             if (g_state.phase == PanelPhase::Open &&
                 g_state.touch_mode == PanelTouchMode::HistoryList &&
                 g_state.panel_doc != nullptr &&
@@ -1730,12 +1859,12 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                 const Rml::Vector2i dims = context->GetDimensions();
                 const float px = event->tfinger.x * static_cast<float>(dims.x);
                 const float py = event->tfinger.y * static_cast<float>(dims.y);
-                const Uint64 now_ms = SDL_GetTicks();
+                const Uint64 now_perf = SDL_GetPerformanceCounter();
 
-                g_state.last_motion_ms = now_ms;
-                PushVelocitySample(now_ms, py);
+                g_state.last_motion_perf = now_perf;
+                PushVelocitySample(now_perf, py);
 
-                const float drag_thresh = kHistoryDragThresholdDp * GetDpRatio();
+                const float drag_thresh = std::max(5.5f, kHistoryDragThresholdDp * GetDpRatio());
                 const float dx_px = px - g_state.start_px_x;
                 const float dy_px = py - g_state.start_px_y;
                 const float max_scroll = GetMaxHistoryScroll();
@@ -1761,6 +1890,8 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                         g_state.is_scrolling_history = true;
                         g_state.lp_pending = false;
                         g_state.start_px_y = py;
+                        g_state.smoothed_drag_y = py;
+                        g_state.have_smoothed_drag_y = true;
                         g_state.start_scroll_top =
                             g_state.history_scroll->GetScrollTop();
                     }
@@ -1770,7 +1901,14 @@ bool OnSDLEvent(const SDL_Event* event, void*)
 
                 if (max_scroll > kGeometryEpsilon)
                 {
-                    const float delta_y = py - g_state.start_px_y;
+                    // Ultra-light capacitive jitter filter for silky 1:1 tracking.
+                    g_state.smoothed_drag_y =
+                        g_state.have_smoothed_drag_y
+                        ? (g_state.smoothed_drag_y * 0.16f + py * 0.84f)
+                        : py;
+                    g_state.have_smoothed_drag_y = true;
+
+                    const float delta_y = g_state.smoothed_drag_y - g_state.start_px_y;
                     const float target_scroll = std::clamp(
                         g_state.start_scroll_top - delta_y,
                         0.0f,
@@ -1816,8 +1954,13 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                 const float start_norm_x = g_state.start_x;
                 const float start_norm_y = g_state.start_y;
                 const Uint64 now_ms = SDL_GetTicks();
+                const Uint64 now_perf = SDL_GetPerformanceCounter();
+                const float carried_vel = g_state.carried_velocity;
+                const Uint64 carried_ms = g_state.carried_time_ms;
+                g_state.ClearCarriedMomentum();
+
                 const float fling_vel =
-                    was_scrolling ? ComputeFlingVelocity(now_ms) : 0.0f;
+                    was_scrolling ? ComputeFlingVelocity(now_perf) : 0.0f;
 
                 Rml::Context* context =
                     g_state.panel_doc != nullptr
@@ -1921,7 +2064,11 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                     {
                         if (was_scrolling)
                         {
-                            StartHistoryMomentum(fling_vel);
+                            StartHistoryMomentum(
+                                fling_vel,
+                                carried_vel,
+                                carried_ms,
+                                now_ms);
                         }
                         else if (!TryEvaluateSwipe(
                                      event->tfinger.x, event->tfinger.y, true) &&
@@ -1988,7 +2135,10 @@ bool OnSDLEvent(const SDL_Event* event, void*)
             std::erase(g_state.active_fingers, key);
 
             if (key == g_state.tracked_finger)
+            {
                 g_state.ResetGesture();
+                g_state.ClearCarriedMomentum();
+            }
 
             if (g_state.active_fingers.empty())
                 g_state.multi_touch_blocked = false;
@@ -2005,11 +2155,27 @@ bool OnSDLEvent(const SDL_Event* event, void*)
 // Per-frame tick: open animation frame, close fallback, long-press, momentum
 // -----------------------------------------------------------------------------
 
-void OnFrame(float delta_seconds, Uint64 now_ms, void*)
+void OnFrame(float fallback_dt, Uint64 now_ms, void*)
 {
     EnsureHistoryCallbacksBound();
     LoadHistoryFromDisk();
     SyncExternalHide();
+
+    const Uint64 now_perf = SDL_GetPerformanceCounter();
+    const Uint64 freq = SDL_GetPerformanceFrequency();
+
+    double dt = static_cast<double>(std::clamp(fallback_dt, 0.0f, 0.05f));
+    if (g_state.last_frame_perf != 0 && now_perf > g_state.last_frame_perf && freq > 0)
+    {
+        const double measured =
+            static_cast<double>(now_perf - g_state.last_frame_perf) /
+            static_cast<double>(freq);
+        if (measured > 0.0 && measured <= 0.12)
+        {
+            dt = std::clamp(measured, 0.0005, 0.05);
+        }
+    }
+    g_state.last_frame_perf = now_perf;
 
     if (g_state.phase == PanelPhase::OpeningWaitFrame)
     {
@@ -2053,7 +2219,7 @@ void OnFrame(float delta_seconds, Uint64 now_ms, void*)
         }
     }
 
-    // 2. Smooth exponential momentum scroll inside #history-scroll
+    // 2. Silky dynamic-friction momentum scroll inside #history-scroll
     if (g_state.momentum_active && g_state.history_scroll != nullptr)
     {
         const float max_scroll = GetMaxHistoryScroll();
@@ -2065,29 +2231,36 @@ void OnFrame(float delta_seconds, Uint64 now_ms, void*)
             return;
         }
 
-        const float dt = std::min(std::max(delta_seconds, 0.0f), 0.05f);
-        const float decay = std::exp(-kMomentumFriction * dt);
-        const float delta =
-            g_state.momentum_velocity * (1.0f - decay) / kMomentumFriction;
+        const float dp_ratio = GetDpRatio();
+        const float speed_dp = std::fabs(g_state.momentum_velocity) / dp_ratio;
+        const float high_t = std::clamp(speed_dp / kFrictionBlendSpeedDp, 0.0f, 1.0f);
+        const float smooth_t = high_t * high_t * (3.0f - 2.0f * high_t);
+        const double friction = static_cast<double>(
+            kFrictionLowSpeed + (kFrictionHighSpeed - kFrictionLowSpeed) * smooth_t);
+
+        const double decay = std::exp(-friction * dt);
+        const double delta =
+            static_cast<double>(g_state.momentum_velocity) * (1.0 - decay) / friction;
 
         g_state.momentum_pos += delta;
-        g_state.momentum_velocity *= decay;
+        g_state.momentum_velocity =
+            static_cast<float>(static_cast<double>(g_state.momentum_velocity) * decay);
 
         bool hit_edge = false;
-        if (g_state.momentum_pos <= 0.0f)
+        if (g_state.momentum_pos <= 0.0)
         {
-            g_state.momentum_pos = 0.0f;
+            g_state.momentum_pos = 0.0;
             hit_edge = true;
         }
-        else if (g_state.momentum_pos >= max_scroll)
+        else if (g_state.momentum_pos >= static_cast<double>(max_scroll))
         {
-            g_state.momentum_pos = max_scroll;
+            g_state.momentum_pos = static_cast<double>(max_scroll);
             hit_edge = true;
         }
 
-        g_state.history_scroll->SetScrollTop(g_state.momentum_pos);
+        g_state.history_scroll->SetScrollTop(static_cast<float>(g_state.momentum_pos));
 
-        const float stop_threshold = 18.0f * GetDpRatio();
+        const float stop_threshold = kStopVelocityDp * dp_ratio;
         if (hit_edge || std::fabs(g_state.momentum_velocity) < stop_threshold)
         {
             g_state.momentum_active = false;
