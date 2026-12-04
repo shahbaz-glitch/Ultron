@@ -24,7 +24,7 @@ body {
     padding: 1.96vw 0px;
 }
 
-/* CHAT BUBBLE */
+/* USER CHAT BUBBLE */
 
 .chat-message {
     display: block;
@@ -53,6 +53,26 @@ body {
     font-size: 3.92vw;
     line-height: 1.45;
     white-space: pre-wrap;
+}
+
+/* AI RESPONSE (ChatGPT-style clean full-width text, no bubble) */
+
+.ai-message {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    margin-left: 0px;
+    margin-right: 0px;
+    margin-bottom: 3.4vw;
+    padding: 0.6vw 0px;
+    border: 0px;
+    background-color: transparent;
+
+    color: #e2f3f8;
+    font-size: 3.92vw;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
 }
 
 /* INPUT BAR */
@@ -260,6 +280,92 @@ body {
     opacity: 1;
 }
 
+/* TEXT SELECTION OVERLAY (Input Bar + AI Responses) */
+
+#sel-highlight-layer {
+    position: absolute;
+    left: 0px;
+    top: 0px;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    overflow: hidden;
+    z-index: 40;
+}
+
+.sel-highlight-rect {
+    position: absolute;
+    background-color: #3cc8ec40;
+    border-radius: 3dp;
+    pointer-events: none;
+}
+
+.sel-handle {
+    position: absolute;
+    width: 22dp;
+    height: 26dp;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+}
+
+.sel-handle.hidden {
+    visibility: hidden;
+    left: -2000dp;
+    top: -2000dp;
+}
+
+.sel-handle-svg {
+    display: block;
+    width: 22dp;
+    height: 26dp;
+}
+
+#sel-toolbar {
+    position: absolute;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    height: 36dp;
+    padding: 0dp 4dp;
+    box-sizing: border-box;
+    border-radius: 18dp;
+    border: 1dp #3a7b9199;
+    background-color: #071319f0;
+    box-shadow:
+        #000000aa 0px 4dp 12dp;
+    z-index: 60;
+}
+
+#sel-toolbar.hidden {
+    visibility: hidden;
+    left: -2000dp;
+    top: -2000dp;
+}
+
+.sel-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 28dp;
+    padding: 0dp 12dp;
+    box-sizing: border-box;
+    color: #dff5fc;
+    font-size: 13dp;
+    line-height: 28dp;
+    white-space: nowrap;
+}
+
+.sel-btn.hidden {
+    display: none;
+}
+
+.sel-btn.sep {
+    border-left: 1dp #2a5d7088;
+}
+
 /* LANDSCAPE RESPONSIVE SCALING */
 
 @media (orientation: landscape) {
@@ -280,6 +386,12 @@ body {
             #d6faff44 0.25vh 0.25vh 0.49vh 0px inset,
             #25aaff33 -0.25vh -0.25vh 0.74vh 0px inset;
 
+        font-size: 3.92vh;
+    }
+
+    .ai-message {
+        margin-bottom: 3.4vh;
+        padding: 0.6vh 0px;
         font-size: 3.92vh;
     }
 
@@ -450,6 +562,30 @@ body {
 
     </div>
 
+</div>
+
+<!-- TEXT SELECTION LAYER (Highlights, Draggable Handles, Action Toolbar) -->
+<div id="sel-highlight-layer"></div>
+
+<div id="sel-handle-start" class="sel-handle hidden">
+    <svg class="sel-handle-svg" viewBox="0 0 22 26" xmlns="http://www.w3.org/2000/svg">
+        <line x1="11" y1="0" x2="11" y2="11" stroke="#7ce6ff" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="11" cy="17" r="6.5" fill="#5fd8f2" stroke="#d8faff" stroke-width="1.4"/>
+    </svg>
+</div>
+
+<div id="sel-handle-end" class="sel-handle hidden">
+    <svg class="sel-handle-svg" viewBox="0 0 22 26" xmlns="http://www.w3.org/2000/svg">
+        <line x1="11" y1="0" x2="11" y2="11" stroke="#7ce6ff" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="11" cy="17" r="6.5" fill="#5fd8f2" stroke="#d8faff" stroke-width="1.4"/>
+    </svg>
+</div>
+
+<div id="sel-toolbar" class="hidden">
+    <div id="sel-btn-cut" class="sel-btn">Cut</div>
+    <div id="sel-btn-copy" class="sel-btn">Copy</div>
+    <div id="sel-btn-paste" class="sel-btn">Paste</div>
+    <div id="sel-btn-select-all" class="sel-btn">Select All</div>
 </div>
 
 </body>
