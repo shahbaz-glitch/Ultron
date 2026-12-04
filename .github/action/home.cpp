@@ -23,7 +23,8 @@
 #include <vector>
 
 // -----------------------------------------------------------------------------
-// Cross-module bridge exported for panel.cpp (no changes needed in ultron_api.h)
+// Cross-module bridge exported for panel.cpp & selection.cpp
+// (no changes needed in ultron_api.h or main.cpp)
 // -----------------------------------------------------------------------------
 
 using UltronChatHistorySyncCallback = void (*)(const char* const* messages, size_t count);
@@ -855,8 +856,12 @@ bool HasChatMessages(const InputState& state)
     {
         Rml::Element* child = state.chat->GetChild(i);
 
-        if (child && child->IsClassSet("chat-message"))
+        if (child &&
+            (child->IsClassSet("chat-message") ||
+             child->IsClassSet("ai-message")))
+        {
             return true;
+        }
     }
 
     return false;
@@ -876,7 +881,9 @@ void ClearAllChatBubbles(InputState& state)
     {
         Rml::Element* child = state.chat->GetChild(i);
 
-        if (child && child->IsClassSet("chat-message"))
+        if (child &&
+            (child->IsClassSet("chat-message") ||
+             child->IsClassSet("ai-message")))
         {
             to_remove.push_back(child);
         }
@@ -1947,6 +1954,33 @@ Rml::Element* AppendChatBubble(
     }
 
     return state.chat->AppendChild(std::move(bubble));
+}
+
+
+Rml::Element* AppendAiResponseBlock(
+    InputState& state,
+    const Rml::String& message)
+{
+    if (!state.document || !state.chat)
+        return nullptr;
+
+    // ChatGPT-style clean full-width text block (no bubble or border).
+    Rml::ElementPtr block =
+        state.document->CreateElement("div");
+
+    if (!block)
+        return nullptr;
+
+    block->SetClass("ai-message", true);
+    block->SetProperty("word-break", "break-word");
+
+    if (Rml::ElementPtr text_node =
+            state.document->CreateTextNode(message))
+    {
+        block->AppendChild(std::move(text_node));
+    }
+
+    return state.chat->AppendChild(std::move(block));
 }
 
 
@@ -3597,8 +3631,8 @@ bool HandleTouchScrollEvent(
             PushVelocitySample(state, now, y);
         }
 
-        // Long-press to edit is enabled only while #input-bar is expanded
-        // and the user isn't catching an active momentum scroll.
+        // Long-press to edit is enabled only on user bubbles (.chat-message)
+        // while #input-bar is expanded and not catching a momentum scroll.
         if (target == TouchTarget::ChatArea &&
             expanded &&
             !was_gliding)
@@ -4156,7 +4190,7 @@ const bool g_registered =
 } // namespace
 
 // -----------------------------------------------------------------------------
-// Exported bridge functions (called by panel.cpp on the UI thread)
+// Exported bridge functions (called by panel.cpp & selection.cpp on UI thread)
 // -----------------------------------------------------------------------------
 
 extern "C" void UltronChat_SetHistoryCallbacks(
@@ -4215,4 +4249,55 @@ extern "C" void UltronChat_LoadMessages(
         state.document->UpdateDocument();
         HideNativeScrollbars(state.chat);
     }
+}
+
+extern "C" void UltronChat_CancelTouch()
+{
+    InputState& state = State();
+    StopScrollAnimation(state);
+    ResetOverscrollImmediate(state);
+    ResetLastBubbleTap(state);
+    ResetTouchScroll(state);
+}
+
+extern "C" bool UltronChat_IsScrolling()
+{
+    const InputState& state = State();
+    return state.is_scrolling || state.overscroll_active;
+}
+
+extern "C" void UltronChat_SyncInputLayout()
+{
+    InputState& state = State();
+
+    if (!state.document || !state.input || !state.bar || !state.scroll)
+        return;
+
+    // Force an exact line-count & geometry recomputation after external Cut/Paste.
+    state.last_value = "\x01";
+    state.last_line_count = 0;
+
+    state.document->UpdateDocument();
+    UpdateInput(state);
+    state.document->UpdateDocument();
+
+    if (state.first_line_shifted)
+    {
+        SyncScroll(state, false, false);
+    }
+}
+
+extern "C" void UltronChat_AppendAiMessage(const char* text)
+{
+    InputState& state = State();
+
+    if (!state.document || !state.chat || text == nullptr || text[0] == '\0')
+        return;
+
+    ConfigureChatArea(state);
+    AppendAiResponseBlock(state, Rml::String(text));
+
+    state.document->UpdateDocument();
+    HideNativeScrollbars(state.chat);
+    StartSmoothScrollToBottom(state);
 }
