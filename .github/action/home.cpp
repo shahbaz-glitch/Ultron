@@ -53,9 +53,14 @@ constexpr float kMultilineRight = 2.45f;
 constexpr float kExtraGap = 1.5f;
 constexpr float kGeometryEpsilon = 0.5f;
 
+// Expand #input-bar up to 8 visible lines before internal scrolling begins.
+constexpr int kMaxInputVisibleRows = 8;
+
 // Breathing gap between soft keyboard and #input-bar.
 constexpr float kKeyboardBreathingGapDp = 10.0f;
 constexpr float kImeEaseSnappiness = 22.0f;
+constexpr Uint64 kInsetsPollIdleMs = 50;
+constexpr Uint64 kInsetsPollActiveImeMs = 16;
 
 // Long-press to edit threshold (600–700ms range).
 constexpr Uint64 kLongPressDurationMs = 650;
@@ -65,27 +70,28 @@ constexpr int kBubbleCollapseLineLimit = 8;
 constexpr Uint64 kDoubleTapMaxIntervalMs = 340;
 constexpr float kDoubleTapMaxDistanceDp = 36.0f;
 
-// Bottom-edge overscroll navigation (pull up past bottom -> New Chat).
+// Bottom-edge overscroll navigation (deliberate pull up past bottom -> New Chat).
 constexpr float kOverscrollBottomSlopDp = 6.0f;
-constexpr float kOverscrollTriggerDp = 92.0f;
-constexpr float kOverscrollMaxShiftDp = 52.0f;
-constexpr float kOverscrollVerticalRatio = 1.25f;
-constexpr float kOverscrollSpringSnappiness = 22.0f;
+constexpr float kOverscrollActivateDragDp = 18.0f;
+constexpr float kOverscrollTriggerDp = 148.0f;
+constexpr float kOverscrollMaxShiftDp = 64.0f;
+constexpr float kOverscrollVerticalRatio = 1.35f;
+constexpr float kOverscrollSpringSnappiness = 20.0f;
 
-// Native ChatGPT-style fluid scroll physics constants.
+// Gemini-style silky fluid scroll physics constants.
 constexpr size_t kVelocitySampleCapacity = 16;
 constexpr double kVelocityWindowSec = 0.115;
-constexpr double kFlingStationaryCutoffSec = 0.068;
-constexpr float kLightScrollDragDp = 6.0f;
-constexpr float kMinFlingVelocityDp = 55.0f;
-constexpr float kChatMaxFlingVelocityDp = 15000.0f;
-constexpr float kInputMaxFlingVelocityDp = 9500.0f;
-constexpr float kFrictionHighSpeed = 1.45f;
-constexpr float kFrictionLowSpeed = 2.15f;
-constexpr float kFrictionBlendSpeedDp = 1800.0f;
-constexpr float kStopVelocityDp = 9.0f;
-constexpr float kChainBoostFactor = 0.78f;
-constexpr Uint64 kChainWindowMs = 450;
+constexpr double kFlingStationaryCutoffSec = 0.070;
+constexpr float kLightScrollDragDp = 5.5f;
+constexpr float kMinFlingVelocityDp = 42.0f;
+constexpr float kChatMaxFlingVelocityDp = 18000.0f;
+constexpr float kInputMaxFlingVelocityDp = 11000.0f;
+constexpr float kFrictionHighSpeed = 1.15f;
+constexpr float kFrictionLowSpeed = 1.85f;
+constexpr float kFrictionBlendSpeedDp = 2000.0f;
+constexpr float kStopVelocityDp = 5.0f;
+constexpr float kChainBoostFactor = 0.85f;
+constexpr Uint64 kChainWindowMs = 520;
 constexpr float kAutoScrollSnappiness = 18.0f;
 
 UltronChatHistorySyncCallback g_history_sync_callback = nullptr;
@@ -120,8 +126,8 @@ struct TouchSample
 
    Reads exact status bar / cutout top inset (ignoring immersive
    visibility so it is accurate from frame 1 on startup) and live
-   soft keyboard bottom inset so #chat-area stays pinned below
-   the status bar and #input-bar floats cleanly above the keyboard.
+   soft keyboard bottom inset. Polled cleanly from OnFrame and
+   paused during active scrolling to eliminate JNI frame spikes.
 --------------------------------------------------------- */
 
 #if defined(__ANDROID__)
@@ -437,8 +443,7 @@ struct InputState
     float status_bar_top = 0.0f;
     float target_ime_bottom = 0.0f;
     float display_ime_bottom = 0.0f;
-    Uint64 insets_last_ms = 0;
-    bool insets_monitor_posted = false;
+    Uint64 last_insets_poll_ms = 0;
 
     // Isolated mobile touch state for #input-scroll, #chat-area,
     // #send-button, #wing-hit, and non-dismissing guard areas.
@@ -452,6 +457,8 @@ struct InputState
     float touch_start_x = 0.0f;
     float touch_start_y = 0.0f;
     float touch_start_scroll_top = 0.0f;
+    float smoothed_drag_y = 0.0f;
+    bool have_smoothed_drag_y = false;
     Uint64 last_motion_perf = 0;
 
     std::array<TouchSample, kVelocitySampleCapacity> velocity_samples{};
@@ -479,7 +486,6 @@ struct InputState
     // Long-press detection state for chat bubbles (active only when expanded).
     bool long_press_pending = false;
     bool long_press_triggered = false;
-    bool long_press_posted = false;
     Uint64 long_press_start_ms = 0;
     Rml::Element* long_press_bubble = nullptr;
 
@@ -565,6 +571,8 @@ void ResetTouchScroll(InputState& state)
     state.touch_start_x = 0.0f;
     state.touch_start_y = 0.0f;
     state.touch_start_scroll_top = 0.0f;
+    state.smoothed_drag_y = 0.0f;
+    state.have_smoothed_drag_y = false;
     state.last_motion_perf = 0;
     state.velocity_sample_count = 0;
 
@@ -697,13 +705,13 @@ void DismissKeyboard(InputState& state)
 
 void ConfigureChatArea(InputState& state);
 void SyncViewportAndChatLayout(InputState& state, bool from_ime_step = false);
-void EnsureInsetsMonitor(InputState& state);
 void StartSmoothScrollToBottom(InputState& state);
 void StartSmoothScrollToPosition(InputState& state, float goal_scroll);
 int CountWrappedLines(Rml::ElementText* text_element, float available_width, float cursor_width);
 void UpdateInput(InputState& state);
 void SendCurrentMessage(InputState& state);
 void ToggleBarExpanded(InputState& state);
+void BeginEditMessage(InputState& state, Rml::Element* target_bubble);
 void ResetOverscrollImmediate(InputState& state);
 void RelayoutAllChatBubbles(InputState& state);
 void HideNativeScrollbars(Rml::Element* container);
@@ -792,7 +800,6 @@ bool BindElements(Rml::Element* source)
     SyncInitialAndroidTopInset(state);
     ConfigureChatArea(state);
     SyncViewportAndChatLayout(state, false);
-    EnsureInsetsMonitor(state);
     return true;
 }
 
@@ -959,10 +966,6 @@ void NotifyHistoryChanged(const InputState& state)
 
 /* ---------------------------------------------------------
    CHAT AREA CONFIGURATION
-
-   Locks #chat-area width to 88% (matching left: 6%; right: 6%)
-   and hides RmlUi's default desktop scrollbars so bubbles
-   always have full horizontal width.
 --------------------------------------------------------- */
 
 void HideNativeScrollbars(Rml::Element* container)
@@ -1127,11 +1130,6 @@ float GetDpRatio(const InputState& state)
 
 /* ---------------------------------------------------------
    BOTTOM-EDGE OVERSCROLL NAVIGATION (NEW CHAT)
-
-   Pulling upward past the bottom of #chat-area lifts #chat-area
-   with smooth rubber-band resistance and subtle fade once past
-   the trigger threshold. Releasing past the threshold starts a
-   fresh chat while keeping the previous chat saved in panel.cpp.
 --------------------------------------------------------- */
 
 void ApplyOverscrollVisual(
@@ -1157,8 +1155,8 @@ void ApplyOverscrollVisual(
     const float progress = std::clamp(visual_px / max_shift, 0.0f, 1.0f);
     const float opacity =
         ready_to_trigger
-        ? 0.62f
-        : std::clamp(1.0f - progress * 0.24f, 0.76f, 1.0f);
+        ? 0.60f
+        : std::clamp(1.0f - progress * 0.22f, 0.78f, 1.0f);
 
     state.chat->SetProperty(
         "transform",
@@ -1415,33 +1413,9 @@ void SyncViewportAndChatLayout(
 }
 
 
-void StepInsetsMonitorTask(void*);
-
-void EnsureInsetsMonitor(InputState& state)
-{
 #if defined(__ANDROID__)
-    if (state.insets_monitor_posted ||
-        state.app_in_background ||
-        !state.document)
-    {
-        return;
-    }
-
-    if (Ultron_PostToUI(&StepInsetsMonitorTask, nullptr))
-    {
-        state.insets_monitor_posted = true;
-    }
-#else
-    (void)state;
-#endif
-}
-
-
-#if defined(__ANDROID__)
-void StepInsetsMonitor(InputState& state)
+void UpdateAndroidInsets(InputState& state, double dt, Uint64 now_ms)
 {
-    state.insets_monitor_posted = false;
-
     if (state.app_in_background ||
         !state.document ||
         !state.document->IsVisible())
@@ -1449,46 +1423,57 @@ void StepInsetsMonitor(InputState& state)
         return;
     }
 
-    Rml::Context* context = state.document->GetContext();
+    const bool ime_gliding =
+        std::fabs(state.target_ime_bottom - state.display_ime_bottom) > kGeometryEpsilon;
 
-    if (!context)
-        return;
+    const bool scroll_busy =
+        (state.touch_active && (state.is_scrolling || state.overscroll_active)) ||
+        state.anim_mode == ScrollAnimMode::Momentum;
 
-    const float viewport_height =
-        static_cast<float>(context->GetDimensions().y);
-
-    const AndroidInsets insets = QueryAndroidInsets();
-
-    if (insets.valid && viewport_height > kGeometryEpsilon)
+    // Skip JNI calls completely while scrolling unless IME itself is animating.
+    if (!scroll_busy || ime_gliding)
     {
-        const float scale_y =
-            insets.decor_height > 0
-            ? (viewport_height / static_cast<float>(insets.decor_height))
-            : 1.0f;
+        const Uint64 poll_interval =
+            ime_gliding ? kInsetsPollActiveImeMs : kInsetsPollIdleMs;
 
-        const float scaled_top =
-            static_cast<float>(insets.top) * scale_y;
-        const float scaled_ime =
-            static_cast<float>(insets.ime_bottom) * scale_y;
-
-        if (scaled_top > kGeometryEpsilon)
+        if (state.last_insets_poll_ms == 0 ||
+            (now_ms >= state.last_insets_poll_ms &&
+             (now_ms - state.last_insets_poll_ms) >= poll_interval))
         {
-            state.status_bar_top = scaled_top;
+            state.last_insets_poll_ms = now_ms;
+
+            if (Rml::Context* context = state.document->GetContext())
+            {
+                const float viewport_height =
+                    static_cast<float>(context->GetDimensions().y);
+
+                const AndroidInsets insets = QueryAndroidInsets();
+
+                if (insets.valid && viewport_height > kGeometryEpsilon)
+                {
+                    const float scale_y =
+                        insets.decor_height > 0
+                        ? (viewport_height / static_cast<float>(insets.decor_height))
+                        : 1.0f;
+
+                    const float scaled_top =
+                        static_cast<float>(insets.top) * scale_y;
+                    const float scaled_ime =
+                        static_cast<float>(insets.ime_bottom) * scale_y;
+
+                    if (scaled_top > kGeometryEpsilon)
+                    {
+                        state.status_bar_top = scaled_top;
+                    }
+
+                    state.target_ime_bottom =
+                        Ultron_IsOverlayActive(nullptr)
+                        ? 0.0f
+                        : std::max(0.0f, scaled_ime);
+                }
+            }
         }
-
-        // Ignore IME height while an overlay (e.g. panel rename) owns the keyboard.
-        state.target_ime_bottom =
-            Ultron_IsOverlayActive(nullptr)
-            ? 0.0f
-            : std::max(0.0f, scaled_ime);
     }
-
-    const Uint64 now = SDL_GetTicks();
-    const Uint64 elapsed_ms =
-        state.insets_last_ms != 0 && now >= state.insets_last_ms
-        ? (now - state.insets_last_ms)
-        : 16;
-    state.insets_last_ms = now;
 
     const float diff = state.target_ime_bottom - state.display_ime_bottom;
     bool ime_moved = false;
@@ -1503,10 +1488,7 @@ void StepInsetsMonitor(InputState& state)
     }
     else
     {
-        const float dt = std::min(
-            static_cast<float>(elapsed_ms) * 0.001f,
-            0.05f);
-        const float alpha = 1.0f - std::exp(-kImeEaseSnappiness * dt);
+        const float alpha = 1.0f - std::exp(-kImeEaseSnappiness * static_cast<float>(dt));
         state.display_ime_bottom += diff * alpha;
         ime_moved = true;
 
@@ -1516,18 +1498,14 @@ void StepInsetsMonitor(InputState& state)
         }
     }
 
-    SyncViewportAndChatLayout(state, ime_moved);
-    EnsureInsetsMonitor(state);
+    if (ime_moved ||
+        state.last_chat_top < 0.0f ||
+        (state.status_bar_top > kGeometryEpsilon && !scroll_busy))
+    {
+        SyncViewportAndChatLayout(state, ime_moved);
+    }
 }
 #endif
-
-
-void StepInsetsMonitorTask(void*)
-{
-#if defined(__ANDROID__)
-    StepInsetsMonitor(State());
-#endif
-}
 
 
 /* ---------------------------------------------------------
@@ -2219,15 +2197,13 @@ float GetMaxChatScroll(const InputState& state)
 
 
 /* ---------------------------------------------------------
-   VSYNC-LOCKED FLUID SCROLL ENGINE (CHATGPT / NATIVE ANDROID FEEL)
+   VSYNC-LOCKED GEMINI-GRADE FLUID SCROLL ENGINE
 
-   - Driven directly by Ultron_RegisterFrameCallback + high-res
-     SDL_GetPerformanceCounter() for silky 60/90/120Hz pacing.
-   - Progressive speed curve + consecutive flick momentum chaining:
-     gentle swipe -> exact controlled scroll; fast swipe -> effortless
-     high-speed glide; repeated fast swipes -> boosts speed further.
-   - Dynamic friction: light coast at high velocity, smooth landing
-     as it decelerates to a natural stop.
+   - Zero JNI stalls during scroll/fling.
+   - Smooth progressive flick curve (1:1 gentle -> 2.25x fast).
+   - Consecutive same-direction flick momentum chaining.
+   - Viscous fluid deceleration (light high-speed glide, velvet
+     landing down to 5 dp/s) paced by SDL_GetPerformanceCounter.
 --------------------------------------------------------- */
 
 void StartMomentumScroll(
@@ -2254,19 +2230,19 @@ void StartMomentumScroll(
         return;
     }
 
-    // Progressive response curve: 1:1 on gentle flicks, scales smoothly
-    // up to ~1.85x on fast flicks so faster swipes travel effortlessly.
+    // Progressive Gemini-like speed curve:
+    // gentle flicks stay exact 1:1; faster flicks ramp smoothly up to 2.25x.
     const float abs_dp_vel = std::fabs(raw_velocity_px_per_sec) / dp_ratio;
     float speed_scale = 1.0f;
-    if (abs_dp_vel > 650.0f)
+    if (abs_dp_vel > 500.0f)
     {
-        const float excess = std::min((abs_dp_vel - 650.0f) / 2600.0f, 1.0f);
-        speed_scale = 1.0f + 0.85f * excess;
+        const float t = std::min((abs_dp_vel - 500.0f) / 2700.0f, 1.0f);
+        speed_scale = 1.0f + 1.25f * (t * (0.45f + 0.55f * t));
     }
 
     float velocity = raw_velocity_px_per_sec * speed_scale;
 
-    // Chain momentum when user flicks repeatedly in the same direction.
+    // Chain momentum on consecutive flicks in the same direction.
     if (carried_target == target &&
         release_ms >= carried_time_ms &&
         (release_ms - carried_time_ms) <= kChainWindowMs &&
@@ -2349,7 +2325,7 @@ void StartSmoothScrollToPosition(
 }
 
 
-void OnFrame(float fallback_dt, Uint64, void*)
+void OnFrame(float fallback_dt, Uint64 now_ms, void*)
 {
     InputState& state = State();
 
@@ -2378,7 +2354,36 @@ void OnFrame(float fallback_dt, Uint64, void*)
         return;
     }
 
-    // 1. Overscroll rubber-band spring return
+    // 1. Android system/IME insets (throttled and paused during scroll)
+#if defined(__ANDROID__)
+    UpdateAndroidInsets(state, dt, now_ms);
+#endif
+
+    // 2. Long-press edit check on user bubbles (zero task-queue overhead)
+    if (state.long_press_pending)
+    {
+        if (Ultron_IsOverlayActive(nullptr) ||
+            !state.touch_active ||
+            state.touch_target != TouchTarget::ChatArea ||
+            state.is_scrolling ||
+            state.overscroll_active ||
+            state.touch_moved ||
+            !state.long_press_bubble ||
+            !IsBarExpanded(state))
+        {
+            CancelPendingLongPress(state);
+        }
+        else if (now_ms >= state.long_press_start_ms &&
+                 (now_ms - state.long_press_start_ms) >= kLongPressDurationMs)
+        {
+            Rml::Element* target_bubble = state.long_press_bubble;
+            CancelPendingLongPress(state);
+            state.long_press_triggered = true;
+            BeginEditMessage(state, target_bubble);
+        }
+    }
+
+    // 3. Overscroll rubber-band spring return
     if (state.overscroll_rebounding && state.chat)
     {
         const float decay = std::exp(-kOverscrollSpringSnappiness * static_cast<float>(dt));
@@ -2394,7 +2399,7 @@ void OnFrame(float fallback_dt, Uint64, void*)
         }
     }
 
-    // 2. Momentum / Ease-to-target scrolling
+    // 4. Silky momentum & ease-to-target scrolling
     if (state.anim_mode == ScrollAnimMode::None)
         return;
 
@@ -2426,8 +2431,9 @@ void OnFrame(float fallback_dt, Uint64, void*)
         const float dp_ratio = GetDpRatio(state);
         const float speed_dp = std::fabs(state.anim_velocity) / dp_ratio;
         const float high_t = std::clamp(speed_dp / kFrictionBlendSpeedDp, 0.0f, 1.0f);
+        const float smooth_t = high_t * high_t * (3.0f - 2.0f * high_t);
         const double friction = static_cast<double>(
-            kFrictionLowSpeed + (kFrictionHighSpeed - kFrictionLowSpeed) * high_t);
+            kFrictionLowSpeed + (kFrictionHighSpeed - kFrictionLowSpeed) * smooth_t);
 
         const double decay = std::exp(-friction * dt);
         const double delta =
@@ -2824,62 +2830,6 @@ void BeginEditMessage(
 }
 
 
-void StepLongPressTask(void*);
-
-void ScheduleLongPressCheck(InputState& state)
-{
-    if (state.long_press_posted || !state.long_press_pending)
-        return;
-
-    if (Ultron_PostToUI(&StepLongPressTask, nullptr))
-    {
-        state.long_press_posted = true;
-    }
-}
-
-
-void StepLongPress(InputState& state)
-{
-    state.long_press_posted = false;
-
-    if (!state.long_press_pending ||
-        Ultron_IsOverlayActive(nullptr) ||
-        !state.touch_active ||
-        state.touch_target != TouchTarget::ChatArea ||
-        state.is_scrolling ||
-        state.overscroll_active ||
-        state.touch_moved ||
-        !state.long_press_bubble ||
-        !IsBarExpanded(state) ||
-        !state.document ||
-        !state.document->IsVisible())
-    {
-        CancelPendingLongPress(state);
-        return;
-    }
-
-    const Uint64 now = SDL_GetTicks();
-
-    if (now >= state.long_press_start_ms &&
-        now - state.long_press_start_ms >= kLongPressDurationMs)
-    {
-        Rml::Element* target_bubble = state.long_press_bubble;
-        CancelPendingLongPress(state);
-        state.long_press_triggered = true;
-        BeginEditMessage(state, target_bubble);
-        return;
-    }
-
-    ScheduleLongPressCheck(state);
-}
-
-
-void StepLongPressTask(void*)
-{
-    StepLongPress(State());
-}
-
-
 /* ---------------------------------------------------------
    SEND CURRENT MESSAGE (#send-button arrow)
 --------------------------------------------------------- */
@@ -2950,7 +2900,7 @@ void SendCurrentMessage(InputState& state)
 
 
 /* ---------------------------------------------------------
-   APPLY MULTILINE GEOMETRY
+   APPLY MULTILINE GEOMETRY (UP TO 8 VISIBLE LINES)
 --------------------------------------------------------- */
 
 void ApplyMultilineLayout(
@@ -2962,9 +2912,6 @@ void ApplyMultilineLayout(
     const float padding_height =
         control_height * (1.23f / kControlUnits);
 
-    const float maximum_text_height =
-        control_height * (30.15f / kControlUnits);
-
     const float extra_gap =
         control_height * (kExtraGap / kControlUnits);
 
@@ -2974,13 +2921,28 @@ void ApplyMultilineLayout(
     if (line_height <= 0.0f)
         return;
 
-    const int maximum_rows = std::max(
-        1,
-        static_cast<int>(
-            std::floor(
-                (maximum_text_height - padding_height) /
-                    line_height +
-                0.05f)));
+    // Expand cleanly up to 8 visible lines in portrait; cap safely on short
+    // landscape viewports so the chat area always remains visible.
+    int maximum_rows = kMaxInputVisibleRows;
+    if (state.document)
+    {
+        if (Rml::Context* context = state.document->GetContext())
+        {
+            const float viewport_height =
+                static_cast<float>(context->GetDimensions().y);
+            if (viewport_height > kGeometryEpsilon)
+            {
+                const float max_bar_height = viewport_height * 0.46f;
+                const float max_scroll_px = std::max(
+                    line_height,
+                    max_bar_height - control_height - padding_height - extra_gap);
+                const int viewport_rows = std::max(
+                    2,
+                    static_cast<int>(std::floor(max_scroll_px / line_height + 0.05f)));
+                maximum_rows = std::min(kMaxInputVisibleRows, viewport_rows);
+            }
+        }
+    }
 
     const int clamped_lines = std::max(line_count, 1);
 
@@ -3248,10 +3210,6 @@ void UpdateInput(InputState& state)
 
 /* ---------------------------------------------------------
    WEIGHTED HIGH-RES FLING VELOCITY ESTIMATION
-
-   Computes recency-weighted velocity across the last 115ms of
-   finger motion while filtering out Android's touch-lift
-   deceleration artifact so fast flicks keep full momentum.
 --------------------------------------------------------- */
 
 float ComputeFlingVelocity(
@@ -3318,15 +3276,15 @@ float ComputeFlingVelocity(
 
         const double seg_dt =
             static_cast<double>(b.perf_ticks - a.perf_ticks) * inv_freq;
-        if (seg_dt < 0.0008)
+        if (seg_dt < 0.0006)
             continue;
 
         const double seg_vel = -static_cast<double>(b.y - a.y) / seg_dt;
 
-        // Ignore the tiny lift-off slow-down sample at the very end of a flick.
+        // Filter out Android touch-lift micro-deceleration on the final sample.
         if (i == n - 1 &&
             have_prev_seg &&
-            seg_dt < 0.012 &&
+            seg_dt < 0.014 &&
             std::fabs(seg_vel) < std::fabs(prev_seg_vel) * 0.45)
         {
             continue;
@@ -3338,8 +3296,7 @@ float ComputeFlingVelocity(
             0.0,
             1.0);
 
-        // Give stronger weight to recent samples while keeping smoothness.
-        const double recency_weight = (0.35 + 1.65 * progress * progress) * seg_dt;
+        const double recency_weight = (0.30 + 1.70 * progress * progress) * seg_dt;
 
         weighted_vel_sum += seg_vel * recency_weight;
         weight_sum += recency_weight;
@@ -3381,9 +3338,8 @@ bool HandleTouchScrollEvent(
     if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND)
     {
         state.app_in_background = false;
-        state.insets_last_ms = 0;
+        state.last_insets_poll_ms = 0;
         state.last_frame_perf = 0;
-        EnsureInsetsMonitor(state);
         return false;
     }
 
@@ -3540,9 +3496,8 @@ bool HandleTouchScrollEvent(
              target == TouchTarget::ChatArea) &&
             state.anim_mode == ScrollAnimMode::Momentum &&
             state.anim_target == target &&
-            std::fabs(state.anim_velocity) > 80.0f * dp_ratio;
+            std::fabs(state.anim_velocity) > 70.0f * dp_ratio;
 
-        // Preserve momentum briefly so consecutive same-direction flicks chain smoothly.
         if (was_gliding)
         {
             state.carried_target = target;
@@ -3575,6 +3530,8 @@ bool HandleTouchScrollEvent(
         state.touch_start_x = x;
         state.touch_start_y = y;
         state.touch_start_scroll_top = start_scroll_top;
+        state.smoothed_drag_y = y;
+        state.have_smoothed_drag_y = false;
         state.last_motion_perf = now_perf;
         state.velocity_sample_count = 0;
 
@@ -3611,7 +3568,6 @@ bool HandleTouchScrollEvent(
                 state.long_press_pending = true;
                 state.long_press_start_ms = now_ms;
                 state.long_press_bubble = bubble;
-                ScheduleLongPressCheck(state);
             }
             else
             {
@@ -3650,7 +3606,8 @@ bool HandleTouchScrollEvent(
         PushVelocitySample(state, now_perf, y);
 
         const float dp_ratio = GetDpRatio(state);
-        const float drag_threshold = std::max(6.0f, kLightScrollDragDp * dp_ratio);
+        const float drag_threshold = std::max(5.5f, kLightScrollDragDp * dp_ratio);
+        const float overscroll_activate = kOverscrollActivateDragDp * dp_ratio;
 
         const float dx = x - state.touch_start_x;
         const float dy = y - state.touch_start_y;
@@ -3668,7 +3625,7 @@ bool HandleTouchScrollEvent(
             {
                 const float max_shift = kOverscrollMaxShiftDp * dp_ratio;
                 const float visual_px =
-                    max_shift * (1.0f - std::exp(-raw_pull / (max_shift * 1.8f)));
+                    max_shift * (1.0f - std::exp(-raw_pull / (max_shift * 2.1f)));
                 const bool ready = raw_pull >= kOverscrollTriggerDp * dp_ratio;
                 ApplyOverscrollVisual(state, visual_px, ready);
             }
@@ -3691,16 +3648,21 @@ bool HandleTouchScrollEvent(
                 ResetLastBubbleTap(state);
             }
 
+            // Pulling upward while already at bottom: wait for deliberate
+            // 18dp upward pull before engaging New Chat overscroll.
             if (state.touch_target == TouchTarget::ChatArea &&
                 state.overscroll_armed &&
-                dy <= -drag_threshold &&
-                std::fabs(dy) >= std::fabs(dx) * kOverscrollVerticalRatio)
+                dy < 0.0f)
             {
-                state.overscroll_active = true;
-                state.overscroll_start_y = y;
-                state.overscroll_pull_px = 0.0f;
-                CancelPendingLongPress(state);
-                ResetLastBubbleTap(state);
+                if (dy <= -overscroll_activate &&
+                    std::fabs(dy) >= std::fabs(dx) * kOverscrollVerticalRatio)
+                {
+                    state.overscroll_active = true;
+                    state.overscroll_start_y = y;
+                    state.overscroll_pull_px = 0.0f;
+                    CancelPendingLongPress(state);
+                    ResetLastBubbleTap(state);
+                }
                 return true;
             }
 
@@ -3712,6 +3674,8 @@ bool HandleTouchScrollEvent(
                 CancelPendingLongPress(state);
                 ResetLastBubbleTap(state);
                 state.touch_start_y = y;
+                state.smoothed_drag_y = y;
+                state.have_smoothed_drag_y = true;
                 state.touch_start_scroll_top =
                     state.touch_target == TouchTarget::InputScroll
                     ? state.scroll->GetScrollTop()
@@ -3724,7 +3688,14 @@ bool HandleTouchScrollEvent(
         if (max_scroll <= kGeometryEpsilon)
             return true;
 
-        const float delta_y = y - state.touch_start_y;
+        // Ultra-light capacitive jitter filter (zero perceptible lag, silky motion).
+        state.smoothed_drag_y =
+            state.have_smoothed_drag_y
+            ? (state.smoothed_drag_y * 0.16f + y * 0.84f)
+            : y;
+        state.have_smoothed_drag_y = true;
+
+        const float delta_y = state.smoothed_drag_y - state.touch_start_y;
         const float target_scroll = std::clamp(
             state.touch_start_scroll_top - delta_y,
             0.0f,
