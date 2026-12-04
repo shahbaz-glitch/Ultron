@@ -1,11 +1,3 @@
-// panel.cpp
-// Standalone C++20 overlay module:
-// - Finger swipe, backdrop tap, and Back-button control for #slide-panel
-// - Half-panel persistent chat history (saved via SDL_GetPrefPath)
-// - Crisp SVG round status indicators (.history-dot) with active chat on top
-// - Smooth vertical momentum scroll inside #history-scroll
-// - Long-press symbol-only Rename (pencil) & Delete (dustbin) actions
-
 #include "ultron_api.h"
 
 #include <SDL3/SDL.h>
@@ -30,7 +22,7 @@
 #include <vector>
 
 // -----------------------------------------------------------------------------
-// Cross-module bridge exported by home.cpp
+// Cross-module bridges exported by home.cpp & selection.cpp
 // -----------------------------------------------------------------------------
 
 using UltronChatHistorySyncCallback = void (*)(const char* const* messages, size_t count);
@@ -43,6 +35,8 @@ extern "C" void UltronChat_SetHistoryCallbacks(
 extern "C" void UltronChat_LoadMessages(
     const char* const* messages,
     size_t count);
+
+extern "C" bool UltronSelection_IsActive();
 
 namespace
 {
@@ -1320,6 +1314,9 @@ void FinishClose()
 
 bool RequestOpen()
 {
+    if (UltronSelection_IsActive())
+        return false;
+
     SyncExternalHide();
     LoadHistoryFromDisk();
 
@@ -1423,6 +1420,12 @@ bool TryEvaluateSwipe(float current_x, float current_y, bool is_release)
     if (g_state.rename_active)
         return false;
 
+    if (g_state.phase == PanelPhase::Hidden && UltronSelection_IsActive())
+    {
+        g_state.ResetGesture();
+        return false;
+    }
+
     const float dx = current_x - g_state.start_x;
     const float dy = current_y - g_state.start_y;
     const float abs_dx = std::abs(dx);
@@ -1480,7 +1483,7 @@ bool TryEvaluateSwipe(float current_x, float current_y, bool is_release)
 }
 
 // -----------------------------------------------------------------------------
-// SDL input handler (priority 100 — runs before home.cpp and RmlUi)
+// SDL input handler (priority 100 — runs before selection.cpp, home.cpp, RmlUi)
 // -----------------------------------------------------------------------------
 
 bool OnSDLEvent(const SDL_Event* event, void*)
@@ -1564,6 +1567,13 @@ bool OnSDLEvent(const SDL_Event* event, void*)
             if (g_state.multi_touch_blocked)
                 return g_state.phase != PanelPhase::Hidden;
 
+            // Yield completely while text selection / handle dragging is active
+            if (g_state.phase == PanelPhase::Hidden && UltronSelection_IsActive())
+            {
+                g_state.ResetGesture();
+                return false;
+            }
+
             const Uint64 now_ms = SDL_GetTicks();
             g_state.tracked_finger = key;
             g_state.tracking = true;
@@ -1580,7 +1590,7 @@ bool OnSDLEvent(const SDL_Event* event, void*)
             g_state.last_motion_ms = now_ms;
             g_state.velocity_sample_count = 0;
 
-            // Hidden / animating-out: observe passively so home.cpp works normally.
+            // Hidden / animating-out: observe passively so home.cpp & selection.cpp work normally.
             if (g_state.phase != PanelPhase::Open)
             {
                 g_state.touch_mode = PanelTouchMode::SwipeOnly;
@@ -1680,6 +1690,12 @@ bool OnSDLEvent(const SDL_Event* event, void*)
 
         case SDL_EVENT_FINGER_MOTION:
         {
+            if (g_state.phase == PanelPhase::Hidden && UltronSelection_IsActive())
+            {
+                g_state.ResetGesture();
+                return false;
+            }
+
             const FingerKey key{event->tfinger.touchID, event->tfinger.fingerID};
 
             if (!g_state.tracking || g_state.multi_touch_blocked ||
@@ -1776,6 +1792,15 @@ bool OnSDLEvent(const SDL_Event* event, void*)
             const FingerKey key{event->tfinger.touchID, event->tfinger.fingerID};
             const bool was_open = (g_state.phase == PanelPhase::Open);
             bool handled = false;
+
+            if (g_state.phase == PanelPhase::Hidden && UltronSelection_IsActive())
+            {
+                std::erase(g_state.active_fingers, key);
+                g_state.ResetGesture();
+                if (g_state.active_fingers.empty())
+                    g_state.multi_touch_blocked = false;
+                return false;
+            }
 
             if (g_state.tracking && !g_state.multi_touch_blocked &&
                 key == g_state.tracked_finger)
