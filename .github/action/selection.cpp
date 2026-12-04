@@ -1,10 +1,3 @@
-// selection.cpp
-// Standalone C++20 text selection & clipboard module:
-// - Long-press word selection + 2 draggable handles in #message-input & .ai-message
-// - Floating Cut / Copy / Paste / Select All toolbar (Android & desktop clipboard)
-// - Auto-scroll when dragging handles near viewport edges
-// - Zero interference with panel.cpp swipe or home.cpp scroll/edit gestures
-
 #include "ultron_api.h"
 
 #include <SDL3/SDL.h>
@@ -799,7 +792,7 @@ void PlaceToolbarAt(float anchor_center_x, float anchor_top_y, float anchor_bott
     g_sel.doc->UpdateDocument();
 
     const Rml::Vector2f tb_sz = g_sel.toolbar->GetBox().GetSize(Rml::BoxArea::Border);
-    const float tb_w = std::max(tb_sz.x, 70.0f * dp);
+    const float tb_w = std::max(tb_sz.x, 42.0f * dp);
     const float tb_h = std::max(tb_sz.y, 36.0f * dp);
     const float edge_pad = 10.0f * dp;
     const float gap = 10.0f * dp;
@@ -1393,8 +1386,6 @@ bool OnSDLEvent(const SDL_Event* event, void*)
             if (g_sel.mode == SelectionMode::InputSelection ||
                 g_sel.mode == SelectionMode::InputPasteOnly)
             {
-                // Keep native textarea selection intact so typed text replaces it,
-                // only hide the custom handles & toolbar.
                 ClearSelection(false);
             }
             return false;
@@ -1410,7 +1401,6 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                 if (g_sel.mode == SelectionMode::InputSelection ||
                     g_sel.mode == SelectionMode::InputPasteOnly)
                 {
-                    // Let backspace / enter / arrows act on the selection naturally
                     ClearSelection(false);
                 }
             }
@@ -1529,7 +1519,6 @@ bool OnSDLEvent(const SDL_Event* event, void*)
                 const bool was_ai = (g_sel.mode == SelectionMode::AiSelection);
                 ClearSelection(true);
 
-                // Let taps on input bar / send / wing pass straight through to home.cpp
                 if (was_ai && IsPointInElement(g_sel.chat, px, py, 0.0f))
                     return true;
 
@@ -1893,3 +1882,14 @@ struct SelectionRegistrar
 const SelectionRegistrar g_selection_registrar{};
 
 } // namespace
+
+// -----------------------------------------------------------------------------
+// Exported bridge for panel.cpp (prevents swipe-open while selecting text)
+// -----------------------------------------------------------------------------
+
+extern "C" bool UltronSelection_IsActive()
+{
+    return g_sel.mode != SelectionMode::None ||
+           g_sel.drag_target != DragTarget::None ||
+           g_sel.swallow_lp_release;
+}
