@@ -34,20 +34,9 @@ body {
     margin-bottom: 2.45vw;
     padding: 2.94vw 3.92vw;
 
-    border: 0.25vw #65dfff77;
+    background-color: #020405;
+    border: 1dp #48a7c2;
     border-radius: 7.60vw 2.94vw 7.60vw 2.94vw;
-
-    decorator: linear-gradient(
-        125deg,
-        #a9f2ff08 0%,
-        #0878b51c 27%,
-        #061a2b88 52%,
-        #5bdcff08 100%
-    ) border-box;
-
-    box-shadow:
-        #d6faff44 0.25vw 0.25vw 0.49vw 0px inset,
-        #25aaff33 -0.25vw -0.25vw 0.74vw 0px inset;
 
     color: #dffaff;
     font-size: 3.92vw;
@@ -87,22 +76,11 @@ body {
     width: 14.22vw;
     height: 14.22vw;
 
-    border: 0.25vw #65dfff77;
+    background-color: #020405;
+    border: 1dp #48a7c2;
     border-radius: 7.60vw 2.94vw 7.60vw 2.94vw;
 
     overflow: hidden;
-
-    decorator: linear-gradient(
-        125deg,
-        #a9f2ff08 0%,
-        #0878b51c 27%,
-        #061a2b88 52%,
-        #5bdcff08 100%
-    ) border-box;
-
-    box-shadow:
-        #d6faff44 0.25vw 0.25vw 0.49vw 0px inset,
-        #25aaff33 -0.25vw -0.25vw 0.74vw 0px inset;
 
     transition:
         width 0.8s cubic-out,
@@ -332,8 +310,8 @@ body {
     padding: 0dp 4dp;
     box-sizing: border-box;
     border-radius: 18dp;
-    border: 1dp #3a7b9199;
-    background-color: #071319f0;
+    border: 1dp #3a7b91;
+    background-color: #020405f2;
     box-shadow:
         #000000aa 0px 4dp 12dp;
     z-index: 60;
@@ -349,13 +327,10 @@ body {
     display: flex;
     align-items: center;
     justify-content: center;
-    height: 28dp;
-    padding: 0dp 12dp;
+    width: 34dp;
+    height: 30dp;
+    padding: 0dp;
     box-sizing: border-box;
-    color: #dff5fc;
-    font-size: 13dp;
-    line-height: 28dp;
-    white-space: nowrap;
 }
 
 .sel-btn.hidden {
@@ -363,7 +338,13 @@ body {
 }
 
 .sel-btn.sep {
-    border-left: 1dp #2a5d7088;
+    border-left: 1dp #2a5d7070;
+}
+
+.sel-icon {
+    display: block;
+    width: 15dp;
+    height: 15dp;
 }
 
 /* LANDSCAPE RESPONSIVE SCALING */
@@ -379,12 +360,8 @@ body {
         margin-bottom: 2.45vh;
         padding: 2.94vh 3.92vh;
 
-        border: 0.25vh #65dfff77;
+        border: 1dp #48a7c2;
         border-radius: 7.60vh 2.94vh 7.60vh 2.94vh;
-
-        box-shadow:
-            #d6faff44 0.25vh 0.25vh 0.49vh 0px inset,
-            #25aaff33 -0.25vh -0.25vh 0.74vh 0px inset;
 
         font-size: 3.92vh;
     }
@@ -401,12 +378,8 @@ body {
         width: 14.22vh;
         height: 14.22vh;
 
-        border: 0.25vh #65dfff77;
+        border: 1dp #48a7c2;
         border-radius: 7.60vh 2.94vh 7.60vh 2.94vh;
-
-        box-shadow:
-            #d6faff44 0.25vh 0.25vh 0.49vh 0px inset,
-            #25aaff33 -0.25vh -0.25vh 0.74vh 0px inset;
     }
 
     #wing-hit {
@@ -564,7 +537,7 @@ body {
 
 </div>
 
-<!-- TEXT SELECTION LAYER (Highlights, Draggable Handles, Action Toolbar) -->
+<!-- TEXT SELECTION LAYER (Highlights, Draggable Handles, Symbol-Only Toolbar) -->
 <div id="sel-highlight-layer"></div>
 
 <div id="sel-handle-start" class="sel-handle hidden">
@@ -582,10 +555,35 @@ body {
 </div>
 
 <div id="sel-toolbar" class="hidden">
-    <div id="sel-btn-cut" class="sel-btn">Cut</div>
-    <div id="sel-btn-copy" class="sel-btn">Copy</div>
-    <div id="sel-btn-paste" class="sel-btn">Paste</div>
-    <div id="sel-btn-select-all" class="sel-btn">Select All</div>
+    <div id="sel-btn-cut" class="sel-btn">
+        <svg class="sel-icon" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="6.5" cy="7" r="2.5" fill="none" stroke="#a6e6f5" stroke-width="1.9"/>
+            <circle cx="6.5" cy="17" r="2.5" fill="none" stroke="#a6e6f5" stroke-width="1.9"/>
+            <path d="M8.4 8.6 L19 17.5 M8.4 15.4 L19 6.5" fill="none" stroke="#a6e6f5" stroke-width="1.9" stroke-linecap="round"/>
+        </svg>
+    </div>
+    <div id="sel-btn-copy" class="sel-btn">
+        <svg class="sel-icon" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <rect x="9" y="9" width="10.5" height="11" rx="2.2" fill="none" stroke="#a6e6f5" stroke-width="1.9"/>
+            <path d="M6.5 15 H5.8 C4.8 15 4 14.2 4 13.2 V5.8 C4 4.8 4.8 4 5.8 4 H13.2 C14.2 4 15 4.8 15 5.8 V6.5" fill="none" stroke="#a6e6f5" stroke-width="1.9" stroke-linecap="round"/>
+        </svg>
+    </div>
+    <div id="sel-btn-paste" class="sel-btn">
+        <svg class="sel-icon" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <path d="M9 5.5 H6.8 C5.8 5.5 5 6.3 5 7.3 V18.7 C5 19.7 5.8 20.5 6.8 20.5 H17.2 C18.2 20.5 19 19.7 19 18.7 V7.3 C19 6.3 18.2 5.5 17.2 5.5 H15" fill="none" stroke="#a6e6f5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="9" y="3.5" width="6" height="3.6" rx="1.2" fill="none" stroke="#a6e6f5" stroke-width="1.9"/>
+            <path d="M9 12.2 H15 M9 15.8 H13.5" fill="none" stroke="#a6e6f5" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+    </div>
+    <div id="sel-btn-select-all" class="sel-btn">
+        <svg class="sel-icon" width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <path d="M4.5 8.5 V6.2 C4.5 5.2 5.2 4.5 6.2 4.5 H8.5" fill="none" stroke="#a6e6f5" stroke-width="1.9" stroke-linecap="round"/>
+            <path d="M15.5 4.5 H17.8 C18.8 4.5 19.5 5.2 19.5 6.2 V8.5" fill="none" stroke="#a6e6f5" stroke-width="1.9" stroke-linecap="round"/>
+            <path d="M19.5 15.5 V17.8 C19.5 18.8 18.8 19.5 17.8 19.5 H15.5" fill="none" stroke="#a6e6f5" stroke-width="1.9" stroke-linecap="round"/>
+            <path d="M8.5 19.5 H6.2 C5.2 19.5 4.5 18.8 4.5 17.8 V15.5" fill="none" stroke="#a6e6f5" stroke-width="1.9" stroke-linecap="round"/>
+            <path d="M8.5 9.5 H15.5 M8.5 12.5 H15.5 M8.5 15.5 H12.8" fill="none" stroke="#a6e6f5" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+    </div>
 </div>
 
 </body>
