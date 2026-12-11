@@ -11,20 +11,20 @@ body {
     font-family: "Roboto Flex";
 }
 
-/* CHAT AREA */
+/* CHAT AREA (content aligned 6%-94% with 2% side room for outer bubble glow) */
 
 #chat-area {
     position: absolute;
-    left: 6%;
-    right: 6%;
+    left: 4%;
+    width: 88%;
     bottom: 25.74vw;
     height: 75%;
     display: block;
     overflow-y: auto;
-    padding: 1.96vw 0px;
+    padding: 2.4vw 2%;
 }
 
-/* USER CHAT BUBBLE (Obsidian surface + calm soft neon border) */
+/* USER CHAT BUBBLE (Exact same obsidian surface + soft neon glow as #input-bar) */
 
 .chat-message {
     display: block;
@@ -35,12 +35,12 @@ body {
     padding: 2.94vw 3.92vw;
 
     background-color: #020405;
-    border: 1dp #56cfe852;
+    border: 1dp #6ee2ff82;
     border-radius: 7.60vw 2.94vw 7.60vw 2.94vw;
 
     box-shadow:
-        #6be8ff20 0px 0px 4dp inset,
-        #28b4d816 0px 0px 8dp inset;
+        #4fd4f236 0px 0px 8dp,
+        #8ef0ff26 0px 0px 5dp inset;
 
     color: #dffaff;
     font-size: 3.92vw;
@@ -366,7 +366,7 @@ body {
 
     #chat-area {
         bottom: 25.74vh;
-        padding: 1.96vh 0px;
+        padding: 2.4vh 2%;
     }
 
     .chat-message {
