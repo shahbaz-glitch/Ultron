@@ -24,7 +24,7 @@ body {
     padding: 2.4vw 2%;
 }
 
-/* USER CHAT BUBBLE (Exact same obsidian surface + soft neon glow as #input-bar) */
+/* USER CHAT BUBBLE (Calm soft neon matching panel.rml) */
 
 .chat-message {
     display: block;
@@ -35,12 +35,12 @@ body {
     padding: 2.94vw 3.92vw;
 
     background-color: #020405;
-    border: 1dp #6ee2ff82;
+    border: 1dp #5fd8f55c;
     border-radius: 7.60vw 2.94vw 7.60vw 2.94vw;
 
     box-shadow:
-        #4fd4f236 0px 0px 8dp,
-        #8ef0ff26 0px 0px 5dp inset;
+        #4ccbe824 0px 0px 5dp,
+        #80ecff1a 0px 0px 4dp inset;
 
     color: #dffaff;
     font-size: 3.92vw;
@@ -68,7 +68,7 @@ body {
     word-break: break-word;
 }
 
-/* INPUT BAR (Obsidian surface + soft neon border) */
+/* INPUT BAR (Subtle soft neon when collapsed, calm glow when expanded) */
 
 #input-bar {
     position: absolute;
@@ -81,12 +81,12 @@ body {
     height: 14.22vw;
 
     background-color: #020405;
-    border: 1dp #5fd8f55c;
+    border: 1dp #5fd8f542;
     border-radius: 7.60vw 2.94vw 7.60vw 2.94vw;
 
     box-shadow:
-        #4ccbe824 0px 0px 5dp,
-        #80ecff1a 0px 0px 4dp inset;
+        #4ccbe818 0px 0px 4dp,
+        #80ecff12 0px 0px 3dp inset;
 
     overflow: hidden;
 
@@ -97,10 +97,10 @@ body {
 
 #input-bar.expanded {
     width: 88%;
-    border: 1dp #6ee2ff82;
+    border: 1dp #5fd8f55c;
     box-shadow:
-        #4fd4f236 0px 0px 8dp,
-        #8ef0ff26 0px 0px 5dp inset;
+        #4ccbe824 0px 0px 5dp,
+        #80ecff1a 0px 0px 4dp inset;
 }
 
 /* WING HIT AREA */
