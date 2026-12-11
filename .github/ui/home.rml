@@ -24,7 +24,7 @@ body {
     padding: 1.96vw 0px;
 }
 
-/* USER CHAT BUBBLE */
+/* USER CHAT BUBBLE (Obsidian surface + calm soft neon border) */
 
 .chat-message {
     display: block;
@@ -35,8 +35,12 @@ body {
     padding: 2.94vw 3.92vw;
 
     background-color: #020405;
-    border: 1dp #48a7c2;
+    border: 1dp #56cfe852;
     border-radius: 7.60vw 2.94vw 7.60vw 2.94vw;
+
+    box-shadow:
+        #6be8ff20 0px 0px 4dp inset,
+        #28b4d816 0px 0px 8dp inset;
 
     color: #dffaff;
     font-size: 3.92vw;
@@ -64,7 +68,7 @@ body {
     word-break: break-word;
 }
 
-/* INPUT BAR */
+/* INPUT BAR (Obsidian surface + soft neon border) */
 
 #input-bar {
     position: absolute;
@@ -77,8 +81,12 @@ body {
     height: 14.22vw;
 
     background-color: #020405;
-    border: 1dp #48a7c2;
+    border: 1dp #5fd8f55c;
     border-radius: 7.60vw 2.94vw 7.60vw 2.94vw;
+
+    box-shadow:
+        #4ccbe824 0px 0px 5dp,
+        #80ecff1a 0px 0px 4dp inset;
 
     overflow: hidden;
 
@@ -89,6 +97,10 @@ body {
 
 #input-bar.expanded {
     width: 88%;
+    border: 1dp #6ee2ff82;
+    box-shadow:
+        #4fd4f236 0px 0px 8dp,
+        #8ef0ff26 0px 0px 5dp inset;
 }
 
 /* WING HIT AREA */
@@ -123,7 +135,7 @@ body {
     left: 4.2%;
 }
 
-/* INPUT SCROLL VIEWPORT (Handles 4-line max height + vertical scroll) */
+/* INPUT SCROLL VIEWPORT (Handles up to 8-line expand + vertical scroll) */
 
 #input-scroll {
     position: absolute;
@@ -310,9 +322,10 @@ body {
     padding: 0dp 4dp;
     box-sizing: border-box;
     border-radius: 18dp;
-    border: 1dp #3a7b91;
+    border: 1dp #5fd8f555;
     background-color: #020405f2;
     box-shadow:
+        #4ccbe822 0px 0px 6dp,
         #000000aa 0px 4dp 12dp;
     z-index: 60;
 }
@@ -359,10 +372,7 @@ body {
     .chat-message {
         margin-bottom: 2.45vh;
         padding: 2.94vh 3.92vh;
-
-        border: 1dp #48a7c2;
         border-radius: 7.60vh 2.94vh 7.60vh 2.94vh;
-
         font-size: 3.92vh;
     }
 
@@ -378,7 +388,6 @@ body {
         width: 14.22vh;
         height: 14.22vh;
 
-        border: 1dp #48a7c2;
         border-radius: 7.60vh 2.94vh 7.60vh 2.94vh;
     }
 
