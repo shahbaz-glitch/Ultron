@@ -20,9 +20,9 @@
 
     #slide-panel {
       position: absolute;
-      left: 2.25%;
+      left: 2.1%;
       top: 6%;
-      width: 76.25%;
+      width: 76.4%;
       height: 90.8%;
       box-sizing: border-box;
       border: 1dp #5fd8f55c;
