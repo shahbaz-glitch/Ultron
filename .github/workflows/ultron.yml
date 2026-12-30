@@ -1,0 +1,818 @@
+name: Build Ultron Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ultron-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_NAME: "Ultron"
+  APPLICATION_ID: "com.shahbazglitch.ultron"
+
+  # Set to "latest" to auto-track latest stable release, or pin e.g. "6.3" / "3.4.22"
+  RMLUI_VERSION: "latest"
+  SDL_VERSION: "latest"
+  FREETYPE_VERSION: "VER-2-14-3"
+  LUNASVG_VERSION: "3.5.0"
+
+  ANDROID_API: "36"
+  ANDROID_MIN_SDK: "26"
+  ANDROID_NDK_VERSION: "30.0.16248370"
+  ANDROID_ABI: "arm64-v8a"
+
+  CMAKE_VERSION: "3.31.6"
+  BUILD_TOOLS_VERSION: "36.1.0"
+  AGP_VERSION: "9.5.0"
+  GRADLE_VERSION: "9.9.3"
+
+  APP_VERSION_NAME: "0.1.0"
+  APP_VERSION_CODE: "1"
+
+jobs:
+  build-android:
+    name: Build Ultron
+    runs-on: ubuntu-24.04
+
+    steps:
+      # ============================================================
+      # 1. CHECKOUT & TOOLCHAIN
+      # ============================================================
+
+      - name: Checkout Ultron
+        uses: actions/checkout@v7
+
+      - name: Setup Java 21 LTS
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK packages & Ninja
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | sdkmanager --licenses >/dev/null || true
+
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-${ANDROID_API}" \
+            "build-tools;${BUILD_TOOLS_VERSION}" \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "cmake;${CMAKE_VERSION}"
+
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ninja-build
+          fi
+
+          CMAKE_BIN="${ANDROID_HOME}/cmake/${CMAKE_VERSION}/bin"
+          echo "${CMAKE_BIN}" >> "${GITHUB_PATH}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+          echo "UI_PREBUILT=${RUNNER_TEMP}/cache/ui-prebuilt" >> "${GITHUB_ENV}"
+
+      # ============================================================
+      # 2. RESOLVE RMLUI & SDL3 RELEASE TAGS
+      # ============================================================
+
+      - name: Resolve RmlUi and SDL3 tags
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${RMLUI_VERSION}" == "latest" ]]; then
+            RMLUI_TAG="$(
+              curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                "https://api.github.com/repos/mikke89/RmlUi/releases/latest" \
+              | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'])"
+            )"
+          else
+            RMLUI_TAG="${RMLUI_VERSION}"
+          fi
+
+          if [[ "${SDL_VERSION}" == "latest" ]]; then
+            SDL_TAG="$(
+              curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                "https://api.github.com/repos/libsdl-org/SDL/releases?per_page=30" \
+              | python3 - <<'PYEOF'
+          import json, sys
+          rels = json.load(sys.stdin)
+          tag = next(
+              (
+                  r["tag_name"]
+                  for r in rels
+                  if not r.get("draft")
+                  and not r.get("prerelease")
+                  and r.get("tag_name", "").startswith("release-3.")
+              ),
+              "",
+          )
+          print(tag)
+          PYEOF
+            )"
+          elif [[ "${SDL_VERSION}" == release-* ]]; then
+            SDL_TAG="${SDL_VERSION}"
+          else
+            SDL_TAG="release-${SDL_VERSION}"
+          fi
+
+          test -n "${RMLUI_TAG}"
+          test -n "${SDL_TAG}"
+
+          echo "Resolved RmlUi tag: ${RMLUI_TAG}"
+          echo "Resolved SDL3 tag : ${SDL_TAG}"
+          echo "RMLUI_TAG=${RMLUI_TAG}" >> "${GITHUB_ENV}"
+          echo "SDL_TAG=${SDL_TAG}" >> "${GITHUB_ENV}"
+
+      # ============================================================
+      # 3. PREBUILT UI STACK CACHE (FREETYPE + LUNASVG + RMLUI)
+      # ============================================================
+
+      - name: Restore Prebuilt UI Stack cache (${{ env.RMLUI_TAG }})
+        id: cache-ui
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.UI_PREBUILT }}
+          key: ui-rmlui-${{ env.RMLUI_TAG }}-ft-${{ env.FREETYPE_VERSION }}-luna-${{ env.LUNASVG_VERSION }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v3
+
+      - name: Build Prebuilt UI Stack (c++_shared)
+        id: build-ui
+        if: steps.cache-ui.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          UI_WORK="${RUNNER_TEMP}/ui-build-work"
+          NDK_TOOLCHAIN="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake"
+
+          rm -rf "${UI_WORK}" "${UI_PREBUILT}"
+          mkdir -p "${UI_WORK}" "${UI_PREBUILT}/Backends"
+
+          # --- 3a. FreeType ---
+          git clone --depth 1 --branch "${FREETYPE_VERSION}" \
+            "https://github.com/freetype/freetype.git" \
+            "${UI_WORK}/freetype"
+
+          cmake -G Ninja \
+            -S "${UI_WORK}/freetype" \
+            -B "${UI_WORK}/freetype-build" \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_TOOLCHAIN}" \
+            -DANDROID_ABI="${ANDROID_ABI}" \
+            -DANDROID_PLATFORM="android-${ANDROID_MIN_SDK}" \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DFT_DISABLE_ZLIB=ON \
+            -DFT_DISABLE_BZIP2=ON \
+            -DFT_DISABLE_PNG=ON \
+            -DFT_DISABLE_HARFBUZZ=ON \
+            -DFT_DISABLE_BROTLI=ON \
+            -DCMAKE_INSTALL_PREFIX="${UI_PREBUILT}"
+
+          cmake --build "${UI_WORK}/freetype-build" --target install --parallel "$(nproc)"
+
+          # --- 3b. LunaSVG + PlutoVG ---
+          git clone --depth 1 --recurse-submodules --branch "v${LUNASVG_VERSION}" \
+            "https://github.com/sammycage/lunasvg.git" \
+            "${UI_WORK}/lunasvg"
+
+          cmake -G Ninja \
+            -S "${UI_WORK}/lunasvg" \
+            -B "${UI_WORK}/lunasvg-build" \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_TOOLCHAIN}" \
+            -DANDROID_ABI="${ANDROID_ABI}" \
+            -DANDROID_PLATFORM="android-${ANDROID_MIN_SDK}" \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DLUNASVG_BUILD_EXAMPLES=OFF \
+            -DPLUTOVG_BUILD_EXAMPLES=OFF \
+            -DCMAKE_INSTALL_PREFIX="${UI_PREBUILT}"
+
+          cmake --build "${UI_WORK}/lunasvg-build" --target install --parallel "$(nproc)"
+
+          # Fix plutovgConfig.cmake missing find_dependency(Threads) required by plutovg::plutovg
+          PLUTOVG_CONFIG="${UI_PREBUILT}/lib/cmake/plutovg/plutovgConfig.cmake"
+          test -f "${PLUTOVG_CONFIG}"
+          python3 - "${PLUTOVG_CONFIG}" <<'PYEOF'
+          import sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          txt = p.read_text(encoding="utf-8")
+          if "find_dependency(Threads)" not in txt:
+              patch = "include(CMakeFindDependencyMacro)\nfind_dependency(Threads)\n"
+              anchor = 'include("${CMAKE_CURRENT_LIST_DIR}/plutovgTargets.cmake")'
+              if anchor in txt:
+                  txt = txt.replace(anchor, patch + anchor, 1)
+              else:
+                  txt = patch + txt
+              p.write_text(txt, encoding="utf-8")
+          PYEOF
+          grep -q "find_dependency(Threads)" "${PLUTOVG_CONFIG}"
+
+          # --- 3c. RmlUi ---
+          git clone --depth 1 --branch "${RMLUI_TAG}" \
+            "https://github.com/mikke89/RmlUi.git" \
+            "${UI_WORK}/RmlUi"
+
+          cmake -G Ninja \
+            -S "${UI_WORK}/RmlUi" \
+            -B "${UI_WORK}/RmlUi-build" \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_TOOLCHAIN}" \
+            -DANDROID_ABI="${ANDROID_ABI}" \
+            -DANDROID_PLATFORM="android-${ANDROID_MIN_SDK}" \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_FIND_ROOT_PATH="${UI_PREBUILT}" \
+            -DCMAKE_PREFIX_PATH="${UI_PREBUILT}" \
+            -Dplutovg_DIR="${UI_PREBUILT}/lib/cmake/plutovg" \
+            -Dlunasvg_DIR="${UI_PREBUILT}/lib/cmake/lunasvg" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DRMLUI_SAMPLES=OFF \
+            -DRMLUI_FONT_ENGINE=freetype \
+            -DRMLUI_PRECOMPILED_HEADERS=OFF \
+            -DRMLUI_LUA_BINDINGS=OFF \
+            -DRMLUI_LOTTIE_PLUGIN=OFF \
+            -DRMLUI_TRACY_PROFILING=OFF \
+            -DRMLUI_COMPILER_OPTIONS=OFF \
+            -DRMLUI_SVG_PLUGIN=ON \
+            -DCMAKE_INSTALL_PREFIX="${UI_PREBUILT}"
+
+          cmake --build "${UI_WORK}/RmlUi-build" --target install --parallel "$(nproc)"
+
+          # Copy SDL3 platform + OpenGL ES 3 (GL3) renderer backends
+          cp "${UI_WORK}/RmlUi/Backends/RmlUi_Platform_SDL.h" "${UI_PREBUILT}/Backends/"
+          cp "${UI_WORK}/RmlUi/Backends/RmlUi_Platform_SDL.cpp" "${UI_PREBUILT}/Backends/"
+          cp "${UI_WORK}/RmlUi/Backends/RmlUi_Renderer_GL3.h" "${UI_PREBUILT}/Backends/"
+          cp "${UI_WORK}/RmlUi/Backends/RmlUi_Renderer_GL3.cpp" "${UI_PREBUILT}/Backends/"
+          cp "${UI_WORK}/RmlUi/Backends/RmlUi_Include_GL3.h" "${UI_PREBUILT}/Backends/"
+
+          test -f "${UI_PREBUILT}/lib/cmake/plutovg/plutovgConfig.cmake"
+          test -f "${UI_PREBUILT}/lib/cmake/lunasvg/lunasvgConfig.cmake"
+          test -f "${UI_PREBUILT}/lib/cmake/RmlUi/RmlUiConfig.cmake"
+          test -f "${UI_PREBUILT}/Backends/RmlUi_Platform_SDL.cpp"
+          test -f "${UI_PREBUILT}/Backends/RmlUi_Renderer_GL3.cpp"
+          test -f "${UI_PREBUILT}/Backends/RmlUi_Include_GL3.h"
+
+          rm -rf "${UI_WORK}"
+          echo "Prebuilt UI stack (RmlUi ${RMLUI_TAG}, GL3, c++_shared) ready."
+
+      - name: Save Prebuilt UI Stack cache (${{ env.RMLUI_TAG }})
+        if: steps.cache-ui.outputs.cache-hit != 'true' && steps.build-ui.outcome == 'success'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.UI_PREBUILT }}
+          key: ui-rmlui-${{ env.RMLUI_TAG }}-ft-${{ env.FREETYPE_VERSION }}-luna-${{ env.LUNASVG_VERSION }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_ABI }}-api${{ env.ANDROID_MIN_SDK }}-shared-v3
+
+      # ============================================================
+      # 4. GRADLE CACHE
+      # ============================================================
+
+      - name: Cache Gradle
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ env.GRADLE_VERSION }}-agp-${{ env.AGP_VERSION }}-${{ runner.os }}
+          restore-keys: |
+            gradle-${{ env.GRADLE_VERSION }}-
+
+      # ============================================================
+      # 5. PREPARE ANDROID PROJECT & SDL3
+      # ============================================================
+
+      - name: Prepare Android project and SDL3
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          export ANDROID_PROJECT="${RUNNER_TEMP}/android-project"
+          export SDL_SOURCE="${RUNNER_TEMP}/SDL"
+
+          rm -rf "${ANDROID_PROJECT}" "${SDL_SOURCE}"
+
+          git clone \
+            --depth 1 \
+            --branch "${SDL_TAG}" \
+            "https://github.com/libsdl-org/SDL.git" \
+            "${SDL_SOURCE}"
+
+          cp -a "${SDL_SOURCE}/android-project" "${ANDROID_PROJECT}"
+          cp -a "${SDL_SOURCE}" "${ANDROID_PROJECT}/app/jni/SDL"
+          rm -rf "${ANDROID_PROJECT}/app/jni/SDL/.git"
+
+          echo "ANDROID_PROJECT=${ANDROID_PROJECT}" >> "${GITHUB_ENV}"
+
+      # ============================================================
+      # 6. CONFIGURE GRADLE & BASE THEME
+      # ============================================================
+
+      - name: Configure Gradle project & AppTheme
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "${ANDROID_PROJECT}/build.gradle" <<EOF
+          plugins {
+              id 'com.android.application' version '${AGP_VERSION}' apply false
+          }
+          EOF
+
+          cat > "${ANDROID_PROJECT}/settings.gradle" <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "Ultron"
+          include(":app")
+          EOF
+
+          cat > "${ANDROID_PROJECT}/gradle/wrapper/gradle-wrapper.properties" <<EOF
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF
+
+          cat > "${ANDROID_PROJECT}/app/build.gradle" <<EOF
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace = "${APPLICATION_ID}"
+              compileSdk = ${ANDROID_API}
+              buildToolsVersion = "${BUILD_TOOLS_VERSION}"
+              ndkVersion = "${ANDROID_NDK_VERSION}"
+
+              defaultConfig {
+                  applicationId = "${APPLICATION_ID}"
+                  minSdk = ${ANDROID_MIN_SDK}
+                  targetSdk = ${ANDROID_API}
+                  versionCode = ${APP_VERSION_CODE}
+                  versionName = "${APP_VERSION_NAME}"
+
+                  externalNativeBuild {
+                      cmake {
+                          arguments "-DANDROID_PLATFORM=android-${ANDROID_MIN_SDK}",
+                                    "-DANDROID_STL=c++_shared",
+                                    "-DUI_PREBUILT_DIR=${UI_PREBUILT}"
+                          abiFilters "${ANDROID_ABI}"
+                      }
+                  }
+              }
+
+              buildTypes {
+                  debug {
+                      debuggable true
+                  }
+                  release {
+                      minifyEnabled false
+                      proguardFiles(
+                          getDefaultProguardFile('proguard-android-optimize.txt'),
+                          'proguard-rules.pro'
+                      )
+                  }
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path 'jni/CMakeLists.txt'
+                      version '${CMAKE_VERSION}'
+                  }
+              }
+
+              lint {
+                  abortOnError false
+              }
+          }
+          EOF
+
+          cat > "${ANDROID_PROJECT}/gradle.properties" <<'EOF'
+          org.gradle.jvmargs=-Xmx4096m
+          org.gradle.caching=true
+          org.gradle.parallel=true
+          EOF
+
+          rm -f "${ANDROID_PROJECT}/app/src/main/res/values"*/styles.xml
+          mkdir -p "${ANDROID_PROJECT}/app/src/main/res/values"
+
+          cat > "${ANDROID_PROJECT}/app/src/main/res/values/strings.xml" <<EOF
+          <resources>
+              <string name="app_name">${APP_NAME}</string>
+          </resources>
+          EOF
+
+          cat > "${ANDROID_PROJECT}/app/src/main/res/values/styles.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.NoTitleBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+                  <item name="android:colorBackground">@android:color/black</item>
+                  <item name="android:windowNoTitle">true</item>
+                  <item name="android:windowActionBar">false</item>
+                  <item name="android:windowFullscreen">false</item>
+                  <item name="android:statusBarColor">@android:color/black</item>
+                  <item name="android:navigationBarColor">@android:color/black</item>
+                  <item name="android:windowLightStatusBar">false</item>
+              </style>
+          </resources>
+          EOF
+
+      # ============================================================
+      # 7. ADAPTIVE + LEGACY LAUNCHER ICON (OPTIONAL assets/ultron.png)
+      # ============================================================
+
+      - name: Generate adaptive icon (assets/ultron.png)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ICON_SOURCE=""
+          for candidate in \
+            "${GITHUB_WORKSPACE}/assets/ultron.png" \
+            "${GITHUB_WORKSPACE}/.github/assets/ultron.png" \
+            "${GITHUB_WORKSPACE}/ultron.png"; do
+            if [[ -f "${candidate}" ]]; then
+              ICON_SOURCE="${candidate}"
+              break
+            fi
+          done
+
+          if [[ -z "${ICON_SOURCE}" ]]; then
+            echo "No assets/ultron.png found; keeping default SDL launcher icon."
+            echo "HAS_CUSTOM_ICON=false" >> "${GITHUB_ENV}"
+            exit 0
+          fi
+
+          if command -v magick >/dev/null 2>&1; then
+            MAGICK="magick"
+          elif command -v convert >/dev/null 2>&1; then
+            MAGICK="convert"
+          else
+            sudo apt-get update
+            sudo apt-get install -y imagemagick
+            MAGICK="$(command -v magick || command -v convert)"
+          fi
+
+          ICON_WORK="${RUNNER_TEMP}/ultron-icon"
+          RES_DIR="${ANDROID_PROJECT}/app/src/main/res"
+          rm -rf "${ICON_WORK}"
+          mkdir -p \
+            "${ICON_WORK}" \
+            "${RES_DIR}/drawable-nodpi" \
+            "${RES_DIR}/mipmap-anydpi-v26" \
+            "${RES_DIR}/mipmap-mdpi" \
+            "${RES_DIR}/mipmap-hdpi" \
+            "${RES_DIR}/mipmap-xhdpi" \
+            "${RES_DIR}/mipmap-xxhdpi" \
+            "${RES_DIR}/mipmap-xxxhdpi"
+
+          "${MAGICK}" "${ICON_SOURCE}" -resize 720x720 "${ICON_WORK}/fg.png"
+          "${MAGICK}" -size 1080x1080 xc:none "${ICON_WORK}/canvas.png"
+          "${MAGICK}" "${ICON_WORK}/canvas.png" "${ICON_WORK}/fg.png" \
+            -gravity center -composite \
+            "${RES_DIR}/drawable-nodpi/ic_launcher_foreground.png"
+
+          cat > "${RES_DIR}/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@android:color/black" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF
+
+          "${MAGICK}" "${ICON_SOURCE}" -resize 48x48   -background black -gravity center -extent 48x48   "${RES_DIR}/mipmap-mdpi/ic_launcher.png"
+          "${MAGICK}" "${ICON_SOURCE}" -resize 72x72   -background black -gravity center -extent 72x72   "${RES_DIR}/mipmap-hdpi/ic_launcher.png"
+          "${MAGICK}" "${ICON_SOURCE}" -resize 96x96   -background black -gravity center -extent 96x96   "${RES_DIR}/mipmap-xhdpi/ic_launcher.png"
+          "${MAGICK}" "${ICON_SOURCE}" -resize 144x144 -background black -gravity center -extent 144x144 "${RES_DIR}/mipmap-xxhdpi/ic_launcher.png"
+          "${MAGICK}" "${ICON_SOURCE}" -resize 192x192 -background black -gravity center -extent 192x192 "${RES_DIR}/mipmap-xxxhdpi/ic_launcher.png"
+
+          echo "HAS_CUSTOM_ICON=true" >> "${GITHUB_ENV}"
+          echo "Adaptive + legacy icons generated from: ${ICON_SOURCE}"
+
+      # ============================================================
+      # 8. STAGE ANDROID FOLDER (MANIFEST + OPTIONAL JAVA AUTO-COPY)
+      # ============================================================
+
+      - name: Stage android/ manifest and optional Java files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MANIFEST_DEST="${ANDROID_PROJECT}/app/src/main/AndroidManifest.xml"
+          JAVA_ROOT="${ANDROID_PROJECT}/app/src/main/java"
+          SOURCE_ANDROID=""
+
+          for candidate in \
+            "${GITHUB_WORKSPACE}/android" \
+            "${GITHUB_WORKSPACE}/.github/android"; do
+            if [[ -d "${candidate}" ]]; then
+              SOURCE_ANDROID="${candidate}"
+              break
+            fi
+          done
+
+          if [[ -n "${SOURCE_ANDROID}" && -f "${SOURCE_ANDROID}/AndroidManifest.xml" ]]; then
+            cp "${SOURCE_ANDROID}/AndroidManifest.xml" "${MANIFEST_DEST}"
+            echo "Using custom AndroidManifest.xml from: ${SOURCE_ANDROID}"
+          else
+            cat > "${MANIFEST_DEST}" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              android:installLocation="auto">
+
+              <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:allowBackup="false"
+                  android:theme="@style/AppTheme"
+                  android:hardwareAccelerated="true"
+                  android:enableOnBackInvokedCallback="false">
+
+                  <activity
+                      android:name="org.libsdl.app.SDLActivity"
+                      android:label="@string/app_name"
+                      android:alwaysRetainTaskState="true"
+                      android:launchMode="singleTask"
+                      android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+                      android:preferMinimalPostProcessing="true"
+                      android:windowSoftInputMode="adjustNothing"
+                      android:exported="true">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+
+                  </activity>
+
+              </application>
+
+          </manifest>
+          EOF
+            echo "Using built-in minimal default AndroidManifest.xml (zero extra permissions)."
+          fi
+
+          JAVA_COUNT=0
+          if [[ -n "${SOURCE_ANDROID}" ]]; then
+            while IFS= read -r -d '' JAVA_FILE; do
+              python3 - "${JAVA_FILE}" "${JAVA_ROOT}" "${APPLICATION_ID}" <<'PYEOF'
+          import re
+          import shutil
+          import sys
+          from pathlib import Path
+
+          src = Path(sys.argv[1])
+          java_root = Path(sys.argv[2])
+          default_pkg = sys.argv[3]
+
+          text = src.read_text(encoding="utf-8", errors="ignore")
+          cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+          cleaned = re.sub(r"//.*", "", cleaned)
+          match = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", cleaned, flags=re.MULTILINE)
+          pkg = match.group(1) if match else default_pkg
+
+          dest_dir = java_root / pkg.replace(".", "/")
+          dest_dir.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(src, dest_dir / src.name)
+          print(f"Copied Java: {src.name} -> {pkg}")
+          PYEOF
+              JAVA_COUNT=$((JAVA_COUNT + 1))
+            done < <(find "${SOURCE_ANDROID}" -maxdepth 3 -type f -name '*.java' -print0)
+          fi
+
+          echo "JAVA_COUNT=${JAVA_COUNT}" >> "${GITHUB_ENV}"
+          echo "Optional Java files staged: ${JAVA_COUNT}"
+
+      # ============================================================
+      # 9. STAGE NATIVE SOURCES & ASSETS
+      # ============================================================
+
+      - name: Stage native sources and assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          find_file() {
+            for p in "$@"; do
+              if [[ -f "${p}" ]]; then echo "${p}"; return 0; fi
+            done
+            return 1
+          }
+
+          find_dir() {
+            for p in "$@"; do
+              if [[ -d "${p}" ]]; then echo "${p}"; return 0; fi
+            done
+            return 1
+          }
+
+          SOURCE_CMAKE="$(find_file "${GITHUB_WORKSPACE}/CMakeLists.txt" "${GITHUB_WORKSPACE}/.github/CMakeLists.txt")"
+          SOURCE_MAIN="$(find_file "${GITHUB_WORKSPACE}/main.cpp" "${GITHUB_WORKSPACE}/.github/main.cpp")"
+          SOURCE_API="$(find_file "${GITHUB_WORKSPACE}/api.h" "${GITHUB_WORKSPACE}/.github/api.h")"
+
+          NATIVE_DIR="${ANDROID_PROJECT}/app/jni"
+          ASSETS_UI="${ANDROID_PROJECT}/app/src/main/assets/ui"
+          ASSETS_FONTS="${ANDROID_PROJECT}/app/src/main/assets/fonts"
+
+          mkdir -p \
+            "${NATIVE_DIR}/core" \
+            "${NATIVE_DIR}/action" \
+            "${NATIVE_DIR}/third_party" \
+            "${ASSETS_UI}" \
+            "${ASSETS_FONTS}"
+
+          cp "${SOURCE_CMAKE}" "${NATIVE_DIR}/CMakeLists.txt"
+          cp "${SOURCE_MAIN}" "${NATIVE_DIR}/main.cpp"
+          cp "${SOURCE_API}" "${NATIVE_DIR}/api.h"
+
+          if SOURCE_CORE="$(find_dir "${GITHUB_WORKSPACE}/core" "${GITHUB_WORKSPACE}/.github/core")"; then
+            cp -a "${SOURCE_CORE}/." "${NATIVE_DIR}/core/"
+          fi
+
+          if SOURCE_ACTION="$(find_dir "${GITHUB_WORKSPACE}/action" "${GITHUB_WORKSPACE}/.github/action")"; then
+            cp -a "${SOURCE_ACTION}/." "${NATIVE_DIR}/action/"
+          fi
+
+          if SOURCE_TP="$(find_dir "${GITHUB_WORKSPACE}/third_party")"; then
+            cp -a "${SOURCE_TP}/." "${NATIVE_DIR}/third_party/"
+          fi
+          if [[ ! -f "${NATIVE_DIR}/third_party/stb_image.h" ]]; then
+            curl -fsSL "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h" \
+              -o "${NATIVE_DIR}/third_party/stb_image.h"
+          fi
+
+          if SOURCE_UI="$(find_dir "${GITHUB_WORKSPACE}/ui" "${GITHUB_WORKSPACE}/.github/ui")"; then
+            cp -a "${SOURCE_UI}/." "${ASSETS_UI}/"
+          fi
+
+          if SOURCE_FONTS="$(find_dir "${GITHUB_WORKSPACE}/fonts" "${GITHUB_WORKSPACE}/.github/fonts")"; then
+            cp -a "${SOURCE_FONTS}/." "${ASSETS_FONTS}/"
+          fi
+
+          echo "Staging native sources & assets: PASSED"
+
+      # ============================================================
+      # 10. VERIFY PROJECT & BUILD APK
+      # ============================================================
+
+      - name: Verify staged project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NATIVE_DIR="${ANDROID_PROJECT}/app/jni"
+          test -f "${NATIVE_DIR}/CMakeLists.txt"
+          test -f "${NATIVE_DIR}/main.cpp"
+          test -f "${NATIVE_DIR}/api.h"
+          test -f "${NATIVE_DIR}/third_party/stb_image.h"
+          test -f "${ANDROID_PROJECT}/app/src/main/res/values/styles.xml"
+          test -f "${ANDROID_PROJECT}/app/src/main/AndroidManifest.xml"
+          test -f "${UI_PREBUILT}/lib/cmake/RmlUi/RmlUiConfig.cmake"
+          test -f "${UI_PREBUILT}/Backends/RmlUi_Platform_SDL.cpp"
+          test -f "${UI_PREBUILT}/Backends/RmlUi_Renderer_GL3.cpp"
+
+          grep -q 'RMLUI_SDL_VERSION_MAJOR=3' "${NATIVE_DIR}/CMakeLists.txt"
+          grep -q 'c++_shared' "${ANDROID_PROJECT}/app/build.gradle"
+
+          echo "Staged project verification: PASSED"
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "${ANDROID_PROJECT}"
+          chmod +x ./gradlew
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            --info \
+            --console=plain \
+            assembleDebug \
+            2>&1 | tee "${RUNNER_TEMP}/gradle-build.log"
+
+      # ============================================================
+      # 11. VALIDATE & UPLOAD APK
+      # ============================================================
+
+      - name: Validate and prepare APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="${ANDROID_PROJECT}/app/build/outputs/apk/debug/app-debug.apk"
+          BADGING="${RUNNER_TEMP}/apk-badging.txt"
+          APK_CONTENTS="${RUNNER_TEMP}/apk-contents.txt"
+
+          test -f "${APK}"
+          mkdir -p "${GITHUB_WORKSPACE}/artifacts"
+          cp "${APK}" "${GITHUB_WORKSPACE}/artifacts/ultron-debug.apk"
+
+          AAPT_BIN="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/aapt2"
+          if [[ ! -x "${AAPT_BIN}" ]]; then
+            AAPT_BIN="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/aapt"
+          fi
+
+          "${AAPT_BIN}" dump badging "${APK}" | tee "${BADGING}"
+
+          grep -q "package: name='${APPLICATION_ID}'" "${BADGING}"
+          grep -q "application-label:'${APP_NAME}'" "${BADGING}"
+          grep -q "native-code: '${ANDROID_ABI}'" "${BADGING}"
+          grep -Eq "uses-gl-es: '0x3000[0-2]'" "${BADGING}"
+          grep -Eq "(sdkVersion|minSdkVersion):'${ANDROID_MIN_SDK}'" "${BADGING}"
+          grep -q "targetSdkVersion:'${ANDROID_API}'" "${BADGING}"
+
+          unzip -Z1 "${APK}" > "${APK_CONTENTS}"
+
+          grep -Fqx "lib/${ANDROID_ABI}/libmain.so" "${APK_CONTENTS}"
+          grep -Fqx "lib/${ANDROID_ABI}/libSDL3.so" "${APK_CONTENTS}"
+          grep -Fqx "lib/${ANDROID_ABI}/libc++_shared.so" "${APK_CONTENTS}"
+
+          if [[ "${HAS_CUSTOM_ICON:-false}" == "true" ]]; then
+            grep -Fqx "res/mipmap-anydpi-v26/ic_launcher.xml" "${APK_CONTENTS}"
+          fi
+
+          echo "APK validation: PASSED"
+          ls -lh "${GITHUB_WORKSPACE}/artifacts/ultron-debug.apk"
+
+      - name: Upload Ultron APK
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ultron-android-debug
+          path: artifacts/ultron-debug.apk
+          if-no-files-found: warn
+          compression-level: 0
+
+      - name: Generate build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "# Ultron Android Build"
+            echo
+            echo "| Property | Value |"
+            echo "|---|---|"
+            echo "| App | ${APP_NAME} |"
+            echo "| Package | ${APPLICATION_ID} |"
+            echo "| Renderer | RmlUi GL3 (OpenGL ES 3.0) |"
+            echo "| RmlUi | ${RMLUI_TAG:-unknown} + FreeType ${FREETYPE_VERSION} + LunaSVG ${LUNASVG_VERSION} (cached) |"
+            echo "| SDL3 | ${SDL_TAG:-unknown} |"
+            echo "| Custom Java Files | ${JAVA_COUNT:-0} |"
+            echo "| Android SDK / Min | API ${ANDROID_API} / Min ${ANDROID_MIN_SDK} |"
+            echo "| AGP / Gradle | ${AGP_VERSION} / ${GRADLE_VERSION} |"
+            echo "| NDK / CMake / STL | ${ANDROID_NDK_VERSION} / ${CMAKE_VERSION} / c++_shared |"
+            echo "| ABI | ${ANDROID_ABI} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ultron-build-diagnostics
+          path: |
+            ${{ runner.temp }}/gradle-build.log
+            ${{ runner.temp }}/apk-badging.txt
+            ${{ runner.temp }}/apk-contents.txt
+          if-no-files-found: warn
+          compression-level: 6
