@@ -305,7 +305,7 @@ jobs:
       # ============================================================
 
       - name: Cache Gradle
-        uses: actions/cache/restore@v5
+        uses: actions/cache@v5
         with:
           path: |
             ~/.gradle/caches
