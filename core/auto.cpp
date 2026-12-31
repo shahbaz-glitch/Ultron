@@ -14,7 +14,13 @@
 #include <RmlUi/Debugger.h>
 
 #include "RmlUi_Platform_SDL.h"
+#include "RmlUi_Renderer_GL3.h"
 #include "api.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#define STBI_FAILURE_USERMSG
+#include "stb_image.h"
 
 #include <algorithm>
 #include <cctype>
@@ -22,6 +28,7 @@
 #include <cstdio>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -33,6 +40,7 @@ namespace {
 constexpr const char* kUiDirectory    = "ui";
 constexpr const char* kFontsDirectory = "fonts";
 constexpr const char* kContextName    = "main";
+constexpr size_t kMaxTextureBytes     = 64U * 1024U * 1024U;
 
 // -----------------------------------------------------------------------------
 // Startup Diagnostic Capture (Auto-Opens Visual Debugger Only on Errors)
@@ -50,6 +58,89 @@ void RecordStartupIssue(std::string issue) {
         g_startup_issues.push_back(std::move(issue));
     }
 }
+
+// -----------------------------------------------------------------------------
+// OpenGL ES 3.0 Render Interface (Built-in GL3 + stb_image PNG/JPG/etc.)
+// -----------------------------------------------------------------------------
+
+class UltronRenderInterface_GL3 final : public RenderInterface_GL3 {
+public:
+    Rml::TextureHandle LoadTexture(Rml::Vector2i& texture_dimensions,
+                                   const Rml::String& source) override {
+        Rml::FileInterface* file_interface = Rml::GetFileInterface();
+        if (file_interface == nullptr) {
+            return {};
+        }
+
+        const Rml::FileHandle handle = file_interface->Open(source);
+        if (handle == 0) {
+            return {};
+        }
+
+        std::vector<Rml::byte> file_data;
+        bool read_ok = false;
+
+        if (file_interface->Seek(handle, 0, SEEK_END)) {
+            const size_t length = file_interface->Tell(handle);
+            if (length > 0 &&
+                length <= kMaxTextureBytes &&
+                length <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                file_interface->Seek(handle, 0, SEEK_SET)) {
+                file_data.resize(length);
+                read_ok = (file_interface->Read(file_data.data(), length, handle) == length);
+            }
+        }
+        file_interface->Close(handle);
+
+        if (!read_ok) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlUi: failed to read texture '%s'.", source.c_str());
+            return {};
+        }
+
+        int width = 0;
+        int height = 0;
+        int channels = 0;
+        stbi_uc* pixels = stbi_load_from_memory(
+            file_data.data(),
+            static_cast<int>(file_data.size()),
+            &width,
+            &height,
+            &channels,
+            4
+        );
+
+        if (pixels == nullptr || width <= 0 || height <= 0) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "RmlUi: failed to decode texture '%s': %s",
+                        source.c_str(), stbi_failure_reason());
+            if (pixels != nullptr) {
+                stbi_image_free(pixels);
+            }
+            return {};
+        }
+
+        // Premultiply RGB by alpha (required by RmlUi 6.x GL3 blend state)
+        const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
+        for (size_t i = 0; i < pixel_count; ++i) {
+            stbi_uc* p = pixels + (i * 4U);
+            const unsigned int a = p[3];
+            if (a < 255U) {
+                p[0] = static_cast<stbi_uc>((static_cast<unsigned int>(p[0]) * a + 127U) / 255U);
+                p[1] = static_cast<stbi_uc>((static_cast<unsigned int>(p[1]) * a + 127U) / 255U);
+                p[2] = static_cast<stbi_uc>((static_cast<unsigned int>(p[2]) * a + 127U) / 255U);
+            }
+        }
+
+        texture_dimensions = Rml::Vector2i(width, height);
+        const Rml::TextureHandle tex = GenerateTexture(
+            Rml::Span<const Rml::byte>(pixels, pixel_count * 4U),
+            texture_dimensions
+        );
+        stbi_image_free(pixels);
+        return tex;
+    }
+};
 
 // -----------------------------------------------------------------------------
 // Minimal SDL3 System Interface (Keyboard Decoupled to core/keyboard.cpp)
@@ -295,9 +386,7 @@ struct ActiveTouch {
 };
 
 // -----------------------------------------------------------------------------
-// Independent RmlUi Host Module (InitPriority = 0, RenderLayer = 999)
-// Note: Rml::Context::Update() runs in core/rml_renderer.cpp right before
-// rendering so keyboard, scroll, and app module updates apply on the same frame.
+// Unified RmlUi Host + GL3 Renderer Module (InitPriority = 0, RenderLayer = 999)
 // -----------------------------------------------------------------------------
 
 class RmlUiAutoModule final : public api::Module {
@@ -311,9 +400,7 @@ public:
             return;
         }
 
-        if (Rml::GetRenderInterface() == nullptr) {
-            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                         "RmlUi: RenderInterface not registered before RmlUiAutoModule.");
+        if (!InitRenderer()) {
             return;
         }
 
@@ -330,6 +417,7 @@ public:
             g_startup_check_active = false;
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "RmlUi: Rml::Initialise failed.");
             CleanupInterfaces();
+            ShutdownRenderer();
             return;
         }
         m_initialized = true;
@@ -399,14 +487,27 @@ public:
         }
     }
 
-    void onResize(int w, int h, float dpi) override {
-        if (m_context == nullptr) {
+    void onRender() override {
+        if (m_context == nullptr || m_render == nullptr || !m_render_ready) {
             return;
         }
+        // Update right before rendering so module, scroll, and input changes apply same frame
+        m_context->Update();
+        m_render->BeginFrame();
+        m_context->Render();
+        m_render->EndFrame();
+    }
+
+    void onResize(int w, int h, float dpi) override {
         if (w > 0 && h > 0) {
-            m_context->SetDimensions(Rml::Vector2i(w, h));
+            if (m_render != nullptr && m_render_ready) {
+                m_render->SetViewport(w, h);
+            }
+            if (m_context != nullptr) {
+                m_context->SetDimensions(Rml::Vector2i(w, h));
+            }
         }
-        if (dpi > 0.0f) {
+        if (m_context != nullptr && dpi > 0.0f) {
             m_context->SetDensityIndependentPixelRatio(dpi);
         }
     }
@@ -419,6 +520,22 @@ public:
             }
             m_context->ProcessMouseLeave();
         }
+    }
+
+    void onGraphicsLost() override {
+        m_render_ready = false;
+        if (m_initialized) {
+            Rml::ReleaseCompiledGeometries();
+            Rml::ReleaseTextures();
+        }
+        ShutdownRenderer();
+    }
+
+    bool onGraphicsRestored() override {
+        if (!m_initialized) {
+            return true;
+        }
+        return InitRenderer();
     }
 
     void onShutdown() override {
@@ -447,10 +564,52 @@ public:
             Rml::Shutdown();
         }
 
+        ShutdownRenderer();
         CleanupInterfaces();
     }
 
 private:
+    bool InitRenderer() {
+        ShutdownRenderer();
+
+        Rml::String gl_message;
+        if (!RmlGL3::Initialize(&gl_message)) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlUi: RmlGL3::Initialize failed: %s", gl_message.c_str());
+            return false;
+        }
+        m_gl3_initialized = true;
+
+        auto renderer = std::make_unique<UltronRenderInterface_GL3>();
+        if (!(*renderer)) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "RmlUi: RenderInterface_GL3 initialization failed.");
+            ShutdownRenderer();
+            return false;
+        }
+
+        const int w = std::max(1, api::width());
+        const int h = std::max(1, api::height());
+        renderer->SetViewport(w, h);
+
+        m_render = std::move(renderer);
+        Rml::SetRenderInterface(m_render.get());
+        m_render_ready = true;
+        return true;
+    }
+
+    void ShutdownRenderer() {
+        m_render_ready = false;
+        if (m_render != nullptr && Rml::GetRenderInterface() == m_render.get()) {
+            Rml::SetRenderInterface(nullptr);
+        }
+        m_render.reset();
+        if (m_gl3_initialized) {
+            m_gl3_initialized = false;
+            RmlGL3::Shutdown();
+        }
+    }
+
     bool IsInteractiveElement(const Rml::Element* el) const {
         if (m_context == nullptr || el == nullptr) {
             return false;
@@ -603,9 +762,12 @@ private:
         m_system.reset();
     }
 
+    std::unique_ptr<UltronRenderInterface_GL3> m_render;
     std::unique_ptr<MinimalSystemInterface_SDL> m_system;
     std::unique_ptr<SDLFileInterface> m_file;
     Rml::Context* m_context = nullptr;
+    bool m_gl3_initialized = false;
+    bool m_render_ready = false;
     bool m_initialized = false;
 
     std::unordered_map<TouchKey, ActiveTouch, TouchKeyHash> m_touches;
