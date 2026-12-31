@@ -93,27 +93,40 @@ jobs:
         run: |
           set -euo pipefail
 
+          RMLUI_JSON="${RUNNER_TEMP}/rmlui-release.json"
+          SDL_JSON="${RUNNER_TEMP}/sdl-releases.json"
+          rm -f "${RMLUI_JSON}" "${SDL_JSON}"
+
           if [[ "${RMLUI_VERSION}" == "latest" ]]; then
+            curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/mikke89/RmlUi/releases/latest" \
+              -o "${RMLUI_JSON}"
+
             RMLUI_TAG="$(
-              curl -fsSL \
-                -H "Accept: application/vnd.github+json" \
-                -H "Authorization: Bearer ${GH_TOKEN}" \
-                "https://api.github.com/repos/mikke89/RmlUi/releases/latest" \
-              | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'])"
+              python3 - "${RMLUI_JSON}" <<'PYEOF'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              print(json.load(f).get("tag_name", ""))
+          PYEOF
             )"
           else
             RMLUI_TAG="${RMLUI_VERSION}"
           fi
 
           if [[ "${SDL_VERSION}" == "latest" ]]; then
+            curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/libsdl-org/SDL/releases?per_page=30" \
+              -o "${SDL_JSON}"
+
             SDL_TAG="$(
-              curl -fsSL \
-                -H "Accept: application/vnd.github+json" \
-                -H "Authorization: Bearer ${GH_TOKEN}" \
-                "https://api.github.com/repos/libsdl-org/SDL/releases?per_page=30" \
-              | python3 - <<'PYEOF'
+              python3 - "${SDL_JSON}" <<'PYEOF'
           import json, sys
-          rels = json.load(sys.stdin)
+          with open(sys.argv[1], encoding="utf-8") as f:
+              rels = json.load(f)
           tag = next(
               (
                   r["tag_name"]
@@ -132,6 +145,8 @@ jobs:
           else
             SDL_TAG="release-${SDL_VERSION}"
           fi
+
+          rm -f "${RMLUI_JSON}" "${SDL_JSON}"
 
           test -n "${RMLUI_TAG}"
           test -n "${SDL_TAG}"
@@ -290,7 +305,7 @@ jobs:
       # ============================================================
 
       - name: Cache Gradle
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.gradle/caches
